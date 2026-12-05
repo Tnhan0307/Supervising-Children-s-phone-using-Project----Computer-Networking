@@ -1,0 +1,3 @@
+domain,category,expected_action,in_test50,education_control,source,reviewed
+example.com,unclassified,block,false,false,fixture_only,false
+blocked.example.test,unclassified,block,false,false,local_lab_fixture,false

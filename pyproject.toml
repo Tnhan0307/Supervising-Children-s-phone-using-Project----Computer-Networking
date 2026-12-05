@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openguard-kids"
+version = "0.1.0"
+description = "Bộ khung hợp đồng OpenGuard Kids, nghiệp vụ đang chờ hiện thực"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1", "pydantic>=2.10,<3", "sqlalchemy>=2,<3",
+  "uvicorn>=0.30,<1", "jinja2>=3.1,<4", "rfc8785>=0.1,<1", "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "httpx>=0.27,<1"]
+windows = ["pywin32>=306; sys_platform == 'win32'", "psutil>=6,<8", "PySide6>=6.7,<7"]
+proxy = ["mitmproxy>=11,<13"]
+
+[tool.setuptools.packages.find]
+include = ["shared*", "server*", "agent*", "dashboard*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

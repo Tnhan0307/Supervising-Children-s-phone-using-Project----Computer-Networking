@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "Category": {
+      "enum": [
+        "education",
+        "entertainment",
+        "social",
+        "games",
+        "age_inappropriate",
+        "unclassified"
+      ],
+      "title": "Category",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "domain": {
+      "title": "Domain",
+      "type": "string"
+    },
+    "category": {
+      "$ref": "#/$defs/Category"
+    },
+    "source": {
+      "maxLength": 240,
+      "minLength": 1,
+      "title": "Source",
+      "type": "string"
+    },
+    "reviewed": {
+      "default": false,
+      "title": "Reviewed",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "domain",
+    "category",
+    "source"
+  ],
+  "title": "DomainRecord",
+  "type": "object"
+}

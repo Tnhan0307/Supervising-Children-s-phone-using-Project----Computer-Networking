@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+work/
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+*.pfx
+*.p12
+demo/video.mp4
+demo/raw/
+docs/evidence/*
+!docs/evidence/README.md

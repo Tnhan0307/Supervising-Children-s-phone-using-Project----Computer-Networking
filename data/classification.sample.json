@@ -1,0 +1,5 @@
+[
+  {"domain":"example.com","category":"unclassified","source":"fixture trung tính, chưa phân loại thực","reviewed":false},
+  {"domain":"example.org","category":"unclassified","source":"fixture trung tính, chưa phân loại thực","reviewed":false},
+  {"domain":"blocked.example.test","category":"unclassified","source":"fixture resolver lab, không tính miền công khai nghiệm thu","reviewed":false}
+]
