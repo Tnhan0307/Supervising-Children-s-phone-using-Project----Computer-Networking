@@ -37,3 +37,7 @@ N1/N2/N3 là vị trí, nhóm điền tên và tỷ lệ đóng góp thực tế
 | 21-22/12 | N1 kịch bản; N2 quay/thuyết minh; N3 dựng; cả nhóm tập vấn đáp |
 | 23/12 | Chốt source, README, DOCX/PDF, bằng chứng và video |
 | 24/12 | Nộp theo kênh lớp thông báo |
+
+## Tiến độ N3 ngày 10/12/2026
+
+Dashboard/reporting, preview, UI tray/client và tài liệu học đã có source. N1/N2 cần nối live theo [RUNBOOK](PERSON3_RUNBOOK.md). Dataset246 là ứng viên chưa manual review; kiểm thử native pipe/service và DNS nghiệm thu còn chờ. N2 vẫn phụ trách quay/thuyết minh, N3 dựng video/ghép báo cáo sau khi nhận nội dung và bằng chứng thật. Proxy core vẫn do N1 làm chính.

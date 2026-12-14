@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="vi">
+ <head>
+  <meta charset="utf-8"/>
+  <meta content="width=device-width,initial-scale=1" name="viewport"/>
+  <meta content="light" name="color-scheme"/>
+  <meta content="#641d32" name="theme-color"/>
+  <title>
+   OpenGuard Kids · Cùng con lớn lên
+  </title>
+  <link href="data:," rel="icon"/>
+  <link href="/assets/styles.css" rel="stylesheet"/>
+  <link href="/assets/theme.css" rel="stylesheet"/>
+  <script src="/assets/app.js" type="module">
+  </script>
+ </head>
+ <body data-mode="{{ mode }}">
+  <a class="skip-link" href="#content">
+   Đến nội dung chính
+  </a>
+  <div class="mobile-scrim" id="scrim">
+  </div>
+  <aside aria-label="Điều hướng chính" class="sidebar" id="sidebar">
+   <a aria-label="OpenGuard Kids trang chủ" class="brand" href="/">
+    <span class="brand-mark">
+     o
+     <span>
+      g
+     </span>
+    </span>
+    <span class="brand-name">
+     OpenGuard
+     <span class="brand-kids">
+      KIDS
+     </span>
+    </span>
+   </a>
+   <div class="nav-label">
+    Gia đình của bạn
+   </div>
+   <nav id="main-nav">
+    <a data-page="overview" href="/" aria-label="Tổng quan" title="Tổng quan">
+     <span class="nav-icon" data-icon="overview"></span>
+     <span class="nav-text">Tổng quan</span>
+    </a>
+    <a data-page="reports" href="/reports" aria-label="Báo cáo hoạt động" title="Báo cáo hoạt động">
+     <span class="nav-icon" data-icon="reports"></span>
+     <span class="nav-text">Báo cáo hoạt động</span>
+    </a>
+    <a data-page="policies" href="/policies" aria-label="Thời gian &amp; quy tắc" title="Thời gian &amp; quy tắc">
+     <span class="nav-icon" data-icon="clock"></span>
+     <span class="nav-text">Thời gian &amp; quy tắc</span>
+    </a>
+    <a data-page="requests" href="/requests" aria-label="Yêu cầu của con" title="Yêu cầu của con">
+     <span class="nav-icon" data-icon="heart"></span>
+     <span class="nav-text">Yêu cầu của con</span>
+     <span class="nav-count" hidden="" id="request-count">
+     </span>
+    </a>
+    <a data-page="devices" href="/devices" aria-label="Thiết bị" title="Thiết bị">
+     <span class="nav-icon" data-icon="monitor"></span>
+     <span class="nav-text">Thiết bị</span>
+    </a>
+    <a data-page="audit" href="/audit" aria-label="Lịch sử thay đổi" title="Lịch sử thay đổi">
+     <span class="nav-icon" data-icon="list"></span>
+     <span class="nav-text">Lịch sử thay đổi</span>
+    </a>
+   </nav>
+   <div class="sidebar-bottom">
+    <a class="child-shortcut" href="/child" aria-label="Góc của con" title="Góc của con">
+     <span data-icon="person"></span>
+     <span class="shortcut-copy">
+      Góc của con
+      <small>
+       Cùng xem, cùng hiểu
+      </small>
+     </span>
+     <span data-icon="arrow"></span>
+    </a>
+    <a class="privacy-link" href="/privacy" aria-label="Quyền riêng tư và minh bạch" title="Quyền riêng tư và minh bạch"><span data-icon="shield"></span><span class="privacy-copy">
+     Quyền riêng tư &amp; minh bạch
+     </span></a>
+    <div class="sidebar-person">
+     <span class="avatar small">
+      PH
+     </span>
+     <span class="person-copy">
+      Phụ huynh
+      <small id="session-label">
+       Đang kết nối
+      </small>
+     </span>
+     <button aria-label="Đăng xuất" class="icon-button" id="logout"><span data-icon="logout"></span></button>
+    </div>
+   </div>
+  </aside>
+  <div class="main-shell">
+   <header class="topbar">
+    <button type="button" id="sidebar-toggle" class="icon-button sidebar-toggle" aria-label="Thu gọn thanh điều hướng" aria-controls="sidebar" aria-expanded="true"><span data-icon="sidebar"></span></button>
+    <button aria-expanded="false" aria-label="Mở điều hướng" class="icon-button menu-button" id="menu-toggle"><span data-icon="menu"></span></button>
+    <div class="breadcrumb">
+     Gia đình
+     <span>
+      /
+     </span>
+     <strong id="breadcrumb-current">
+      <span class="nav-text">Tổng quan</span>
+     </strong>
+    </div>
+    <div class="topbar-actions">
+     <span class="mode-pill" id="mode-label">
+      {{ 'Xem thử · Dữ liệu mô phỏng' if mode == 'demo' else 'Máy chủ nhóm' }}
+     </span>
+     <a aria-label="Thông tin quyền riêng tư" class="icon-button help-link" href="/privacy">
+      ?
+     </a>
+     <span class="avatar small dark-avatar">
+      PH
+     </span>
+    </div>
+   </header>
+   {% if mode == 'demo' %}
+   <div class="demo-banner">
+
+    Dữ liệu hư cấu để xem thử. Các thao tác được lưu trong bản mô phỏng, chưa điều khiển máy trẻ.
+   </div>
+   {% endif %}
+   <main id="content" tabindex="-1">
+    <div class="page-heading">
+     <div>
+      <div class="eyebrow" id="page-date">
+       Cùng con mỗi ngày
+      </div>
+      <h1 id="page-title">
+       Tổng quan sử dụng
+      </h1>
+      <p id="page-description">
+       Một góc nhìn rõ ràng về thời gian trên máy tính của con.
+      </p>
+     </div>
+     <div class="heading-actions">
+      <button class="button secondary" id="refresh-button">
+       <span data-icon="refresh"></span>
+       <span>
+        Làm mới
+       </span>
+      </button>
+      <button class="button primary" id="export-button">
+       <span data-icon="download"></span>
+       <span>
+        Xuất báo cáo
+       </span>
+      </button>
+     </div>
+    </div>
+    <div class="filter-bar" id="filters">
+     <div class="child-picker">
+      <span class="avatar" id="child-avatar">
+       A
+      </span>
+      <label for="child-select">
+       <span>
+        Đang xem hồ sơ
+       </span>
+       <select aria-label="Chọn hồ sơ trẻ" id="child-select">
+        <option>
+         Đang tải…
+        </option>
+       </select>
+      </label>
+     </div>
+     <div class="filter-right">
+      <span id="timezone-label">
+       Asia/Ho_Chi_Minh
+      </span>
+      <div aria-label="Khoảng báo cáo" class="segmented" id="range-picker" role="group">
+       <button aria-pressed="true" class="selected" data-range="7">
+        7 ngày
+       </button>
+       <button aria-pressed="false" data-range="30">
+        30 ngày
+       </button>
+      </div>
+     </div>
+    </div>
+    <div class="connection-error" hidden="" id="connection-error">
+    </div>
+    <div class="loading-panel" id="loading">
+     <div class="skeleton skeleton-title">
+     </div>
+     <div class="skeleton skeleton-block">
+     </div>
+     <p>
+      Đang lấy dữ liệu hoạt động…
+     </p>
+    </div>
+    <div hidden="" id="view">
+    </div>
+    <footer class="page-footer">
+     <span>
+      OpenGuard Kids
+     </span>
+     <span>
+      Minh bạch với con, an tâm cùng con.
+     </span>
+    </footer>
+   </main>
+  </div>
+  <dialog aria-labelledby="dialog-title" id="dialog">
+   <form id="dialog-form">
+    <div class="dialog-header">
+     <h2 id="dialog-title">
+     </h2>
+     <button aria-label="Đóng hộp thoại" class="icon-button" id="dialog-close" type="button"><span data-icon="close"></span></button>
+    </div>
+    <div id="dialog-body">
+    </div>
+    <div class="dialog-actions">
+     <button class="button secondary" id="dialog-cancel" type="button">
+      Hủy
+     </button>
+     <button class="button primary" id="dialog-submit" type="submit">
+      Xác nhận
+     </button>
+    </div>
+   </form>
+  </dialog>
+  <div aria-live="polite" class="toast" hidden="" id="toast" role="status">
+  </div>
+  <noscript>
+   <p class="connection-error">
+    Bật JavaScript để xem biểu đồ và gửi các thao tác đến máy chủ.
+   </p>
+  </noscript>
+ </body>
+</html>

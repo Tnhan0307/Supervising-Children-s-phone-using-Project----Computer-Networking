@@ -5,6 +5,7 @@ from starlette.exceptions import HTTPException
 
 from server.routes.control import router as control_router
 from server.routes.reports import router as report_router
+from server.routes.ui_contracts import router as ui_router
 
 
 def create_app() -> FastAPI:
@@ -39,6 +40,10 @@ def create_app() -> FastAPI:
 
     app.include_router(control_router, prefix="/api/v1")
     app.include_router(report_router, prefix="/api/v1")
+    app.include_router(ui_router, prefix="/api/v1")
+    from dashboard.web import create_dashboard_router, mount_assets
+    mount_assets(app)
+    app.include_router(create_dashboard_router(mode="live"))
 
     @app.get("/healthz", tags=["scaffold"])
     async def health():

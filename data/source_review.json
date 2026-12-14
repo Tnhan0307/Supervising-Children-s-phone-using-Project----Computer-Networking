@@ -1,0 +1,394 @@
+[
+  {
+    "domain": "hcmus.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hcmus.edu.vn/",
+    "title": "University of Science - VNUHCM",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hcmut.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hcmut.edu.vn/",
+    "title": "ĐHBK HCM - Trường Đại học Bách khoa ĐHQG HCM",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "uit.edu.vn",
+    "http_status": 200,
+    "final_url": "https://www.uit.edu.vn/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hcmiu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hcmiu.edu.vn/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "uel.edu.vn",
+    "http_status": 200,
+    "final_url": "https://uel.edu.vn/",
+    "title": "Trường Đại học Kinh tế - Luật - UEL",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hcmue.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hcmue.edu.vn/vi/",
+    "title": "Trang chủ",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hcmute.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hcmute.edu.vn/",
+    "title": "Trường Đại học Công nghệ Kỹ thuật TP. HCM | Ho Chi Minh City University of Technology and Engineering",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "ueh.edu.vn",
+    "http_status": 200,
+    "final_url": "https://ueh.edu.vn/",
+    "title": "University of Economics Ho Chi Minh City",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "tdtu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://tdtu.edu.vn/",
+    "title": "Trang chủ | Đại học Tôn Đức Thắng",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "ctu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://www.ctu.edu.vn",
+    "title": "Đại học Cần Thơ - Can Tho University",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hus.vnu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hus.vnu.edu.vn/",
+    "title": "Trường Đại học Khoa học Tự nhiên | ĐHQGHN",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hust.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hust.edu.vn/",
+    "title": "Đại học Bách khoa Hà Nội",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "ptit.edu.vn",
+    "http_status": 200,
+    "final_url": "https://ptit.edu.vn/",
+    "title": "Học viện Công nghệ Bưu chính Viễn thông &#8211; Cơ sở Giáo dục Đại học trọng điểm Quốc gia về kỹ thuật, công nghệ",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "neu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://neu.edu.vn/",
+    "title": "NEU &#8211; Trang web của Đại học Kinh tế Quốc Dân",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "vnu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://vnu.edu.vn/",
+    "title": "Đại học Quốc gia Hà Nội",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hnue.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hnue.edu.vn/",
+    "title": "Trường Đại học Sư phạm Hà Nội | HNUE - Đào tạo Giáo viên Chất lượng cao",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "agu.edu.vn",
+    "http_status": 403,
+    "final_url": "https://www.agu.edu.vn/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "hueuni.edu.vn",
+    "http_status": 200,
+    "final_url": "https://hueuni.edu.vn/portal/vi/",
+    "title": "Cổng thông tin Đại học Huế",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "dtu.edu.vn",
+    "error": "ConnectError",
+    "reviewed_at": "2026-12-10",
+    "scope": "Cần nhóm xác minh thủ công"
+  },
+  {
+    "domain": "qnu.edu.vn",
+    "http_status": 200,
+    "final_url": "https://qnu.edu.vn/",
+    "title": "Trường Đại Học Quy Nhơn",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "pbskids.org",
+    "http_status": 200,
+    "final_url": "https://pbskids.org/",
+    "title": "PBS KIDS",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "disney.com",
+    "http_status": 200,
+    "final_url": "https://www.disney.com/",
+    "title": "Disney.com | The official home for all things Disney",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "lego.com",
+    "http_status": 200,
+    "final_url": "https://www.lego.com/en-us",
+    "title": "Home | Official LEGO® Shop US",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "nickjr.com",
+    "http_status": 200,
+    "final_url": "https://www.nick.com/global",
+    "title": "Nickelodeon Global | Homepage",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "cartoonnetwork.com",
+    "http_status": 200,
+    "final_url": "https://www.youtube.com/@cartoonnetworkasia",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "sesamestreet.org",
+    "http_status": 200,
+    "final_url": "https://www.sesamestreet.org/",
+    "title": "Sesame Street | Preschool Games, Videos, &amp; Coloring Pages to Help Kids Grow Smarter, Stronger &amp; Kinder",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "funbrain.com",
+    "http_status": 200,
+    "final_url": "https://www.funbrain.com/",
+    "title": "Games, Videos, and Books for Kids - Funbrain",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "highlightskids.com",
+    "http_status": 200,
+    "final_url": "https://www.highlightskids.com/",
+    "title": "Highlights Kids",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "storylineonline.net",
+    "http_status": 200,
+    "final_url": "https://storylineonline.net/",
+    "title": "Storyline Online - Home",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "storynory.com",
+    "http_status": 200,
+    "final_url": "https://www.storynory.com/",
+    "title": "Storynory – Free Audio Stories for Kids",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "facebook.com",
+    "http_status": 200,
+    "final_url": "https://www.facebook.com/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "instagram.com",
+    "http_status": 200,
+    "final_url": "https://www.instagram.com/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "tiktok.com",
+    "http_status": 200,
+    "final_url": "https://www.tiktok.com/",
+    "title": "TikTok - Make Your Day",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "reddit.com",
+    "http_status": 200,
+    "final_url": "https://www.reddit.com/",
+    "title": "Reddit",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "discord.com",
+    "http_status": 200,
+    "final_url": "https://discord.com/",
+    "title": "Discord - Group Chat That’s All Fun &amp; Games",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "x.com",
+    "http_status": 200,
+    "final_url": "https://x.com/",
+    "title": "X. It’s what’s happening / X",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "threads.net",
+    "http_status": 200,
+    "final_url": "https://www.threads.com/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "linkedin.com",
+    "error": "ConnectError",
+    "reviewed_at": "2026-12-10",
+    "scope": "Cần nhóm xác minh thủ công"
+  },
+  {
+    "domain": "minecraft.net",
+    "http_status": 200,
+    "final_url": "https://www.minecraft.net/en-us",
+    "title": "Welcome to the Minecraft Official Site | Minecraft",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "roblox.com",
+    "error": "ReadTimeout",
+    "reviewed_at": "2026-12-10",
+    "scope": "Cần nhóm xác minh thủ công"
+  },
+  {
+    "domain": "steampowered.com",
+    "error": "ConnectError",
+    "reviewed_at": "2026-12-10",
+    "scope": "Cần nhóm xác minh thủ công"
+  },
+  {
+    "domain": "epicgames.com",
+    "http_status": 403,
+    "final_url": "https://store.epicgames.com/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "itch.io",
+    "http_status": 200,
+    "final_url": "https://itch.io/",
+    "title": "Download the latest indie games - itch.io",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "nintendo.com",
+    "http_status": 200,
+    "final_url": "https://www.nintendo.com/region-selector/",
+    "title": "Nintendo Region Selector - Official Site",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "chess.com",
+    "http_status": 200,
+    "final_url": "https://www.chess.com/",
+    "title": "Chess.com - Play Chess Online - Free Games",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "dns.google",
+    "http_status": 200,
+    "final_url": "https://dns.google/",
+    "title": "Google Public DNS",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "cloudflare-dns.com",
+    "http_status": 200,
+    "final_url": "https://one.one.one.one/dns/",
+    "title": "1.1.1.1 — One of the Internet’s Fastest, Privacy-First DNS Resolver",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "mozilla.cloudflare-dns.com",
+    "http_status": 200,
+    "final_url": "https://one.one.one.one/dns/",
+    "title": "1.1.1.1 — One of the Internet’s Fastest, Privacy-First DNS Resolver",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "dns.quad9.net",
+    "http_status": 505,
+    "final_url": "https://dns.quad9.net/",
+    "title": "",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  },
+  {
+    "domain": "doh.opendns.com",
+    "http_status": 404,
+    "final_url": "https://doh.opendns.com/",
+    "title": "404 Not Found",
+    "reviewed_at": "2026-12-10",
+    "scope": "HTTP/tiêu đề, chưa kiểm chứng toàn bộ nội dung theo lứa tuổi"
+  }
+]

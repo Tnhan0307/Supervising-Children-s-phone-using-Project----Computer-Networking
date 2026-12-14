@@ -26,7 +26,7 @@ COMMAND = {"schema_version": "1.0", "kind": "add_time", "additional_sec": 900,
            "expires_at": "2026-12-05T00:05:00Z", "purge_generation": 0}
 EVENT = {"ts": TS, "device_id": ID, "child_id": ID, "type": "app_stop",
          "subject": "notepad.exe", "duration_sec": 60, "policy_id": ID}
-REQUEST = {"schema_version": "1.0", "request_id": ID, "kind": "more_time", "requested_sec": 900, "domain": None}
+REQUEST = {"schema_version": "1.0", "request_id": ID, "kind": "more_time", "requested_sec": 900, "domain": None, "reason": "Con cần hoàn thành bài tập Toán."}
 REPORT = {"schema_version": "1.0", "child_id": ID, "timezone": "UTC",
           "days": [{"day": "2026-12-05", "active_sec": 60, "blocked_count": 1}],
           "top_apps": [{"subject": "notepad.exe", "duration_sec": 60, "query_count": 0}],
@@ -80,6 +80,8 @@ EXAMPLES = {
 EXAMPLES["ChildList"] = {"items": [EXAMPLES["Child"]]}
 EXAMPLES["DeviceList"] = {"items": [EXAMPLES["Device"]]}
 EXAMPLES["RequestList"] = {"items": [EXAMPLES["ChildRequest"]]}
+EXAMPLES["PolicyView"] = {"child_id": ID, "version": 1, "policy": POLICY_INPUT}
+EXAMPLES["WebChildRequest"] = dict(REQUEST, device_id=ID)
 EXAMPLES["SignedPolicy"]["signature"] = json.loads(
     Path(__file__).with_name("policy_signature.json").read_text(encoding="utf-8")
 )["hmac_sha256"]

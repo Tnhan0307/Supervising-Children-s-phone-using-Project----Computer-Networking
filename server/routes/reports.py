@@ -1,10 +1,9 @@
-"""Router hợp đồng. TODO theo owner, endpoint chưa làm trả 501."""
-from datetime import date
+"""Reporting N3 đã hiện thực; dependency auth/query scope chờ adapter N1."""
 from uuid import UUID
 from typing import Annotated
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Query
 from shared import models as m
-from server.dependencies import pending, require_parent, require_viewer, require_device, require_reader, get_scoped_session
+from server.dependencies import require_reader, get_scoped_session
 from server.routes import ERROR_RESPONSES
 from shared.protocols import ScopedSession
 
@@ -22,7 +21,7 @@ router = APIRouter()
                 'retry': 'Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không '
                          'retry 4xx trừ 429 Retry-After',
                 'schema_version': '1.0',
-                'implemented': False}})
+                'implemented': True}})
 async def get_children_child_id_reports(
     child_id: UUID,
     query: Annotated[m.ReportRange, Query()],

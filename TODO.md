@@ -1,6 +1,6 @@
 # Checklist triển khai
 
-Tất cả ô trống là việc chưa hoàn thành. Test hiện có chỉ kiểm tra bộ khung, xem [VERIFICATION](docs/VERIFICATION.md).
+Tất cả ô trống là việc chưa hoàn thành. Trạng thái ban đầu và các điều kiện nghiệm thu cần xem cùng phần cập nhật N3 cuối file; kết quả kiểm tra ở, xem [VERIFICATION](docs/VERIFICATION.md).
 
 | Owner | Việc | Phụ thuộc | Điều kiện hoàn thành |
 |---|---|---|---|
@@ -37,3 +37,9 @@ Tất cả ô trống là việc chưa hoàn thành. Test hiện có chỉ kiể
 | Có thì tốt | HTTP/HTTPS path proxy | N1 chính, N2 lifecycle, N3 UI/demo | [PROXY_EXTENSION](docs/PROXY_EXTENSION.md), chỉ bật sau review và lab consent |
 
 Các mục nâng cao chưa có nghiệp vụ trong khung. Proxy có interface/DTO và route cấu hình dự phòng; phát hành cấu hình tới agent và CA lifecycle vẫn cần chốt.
+
+## Cập nhật N3 ngày 10/12/2026
+
+Đã có implementation web/tray UI/client/reporting, app preview riêng, CSV và in PDF, test logic/contract và tài liệu PERSON3. Các hàng N3 phía trên còn điều kiện ghép live; không đánh dấu hoàn tất nghiệm thu toàn hệ thống.
+
+N1/N2 cần ưu tiên adapter ScopedSession.read_activity, auth/session, các route UI, chuyển reason, native pipe/service và ACK. Dataset246/60/50/20 có fixture, còn review nội dung/exempt list/PSL và đo thật. Proxy/WFP chưa triển khai, giữ đúng owner/phần thưởng.

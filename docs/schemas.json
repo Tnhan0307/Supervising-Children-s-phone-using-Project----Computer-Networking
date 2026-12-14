@@ -2457,6 +2457,21 @@
         "title": "Kind",
         "type": "string"
       },
+      "reason": {
+        "anyOf": [
+          {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+        "title": "Reason"
+      },
       "requested_sec": {
         "anyOf": [
           {
@@ -2512,6 +2527,21 @@
         ],
         "title": "Kind",
         "type": "string"
+      },
+      "reason": {
+        "anyOf": [
+          {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+        "title": "Reason"
       },
       "requested_sec": {
         "anyOf": [
@@ -2582,6 +2612,83 @@
     "title": "ChildRequest",
     "type": "object"
   },
+  "WebChildRequest": {
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "default": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "request_id": {
+        "format": "uuid",
+        "title": "Request Id",
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "more_time",
+          "wrong_block"
+        ],
+        "title": "Kind",
+        "type": "string"
+      },
+      "reason": {
+        "anyOf": [
+          {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+        "title": "Reason"
+      },
+      "requested_sec": {
+        "anyOf": [
+          {
+            "maximum": 7200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Requested Sec"
+      },
+      "domain": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Domain"
+      },
+      "device_id": {
+        "format": "uuid",
+        "title": "Device Id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "request_id",
+      "kind",
+      "device_id"
+    ],
+    "title": "WebChildRequest",
+    "type": "object"
+  },
   "RequestList": {
     "$defs": {
       "ChildRequest": {
@@ -2605,6 +2712,21 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+            "title": "Reason"
           },
           "requested_sec": {
             "anyOf": [
@@ -3539,6 +3661,388 @@
     "title": "ActivityReport",
     "type": "object"
   },
+  "ReportSource": {
+    "$defs": {
+      "ActivityEvent": {
+        "additionalProperties": false,
+        "description": "Đúng 7 trường của đề. Metadata chống trùng thuộc EventItem.",
+        "properties": {
+          "ts": {
+            "format": "date-time",
+            "title": "Ts",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "title": "Device Id",
+            "type": "string"
+          },
+          "child_id": {
+            "format": "uuid",
+            "title": "Child Id",
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/$defs/EventType"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "maxLength": 253,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tên exe hoặc registrable domain; sự kiện hệ thống dùng null",
+            "title": "Subject"
+          },
+          "duration_sec": {
+            "description": "Số giây nguyên, >= 0",
+            "minimum": 0,
+            "title": "Duration Sec",
+            "type": "integer"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "title": "Policy Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ts",
+          "device_id",
+          "child_id",
+          "type",
+          "subject",
+          "duration_sec",
+          "policy_id"
+        ],
+        "title": "ActivityEvent",
+        "type": "object"
+      },
+      "EventItem": {
+        "additionalProperties": false,
+        "properties": {
+          "event_id": {
+            "format": "uuid",
+            "title": "Event Id",
+            "type": "string"
+          },
+          "event": {
+            "$ref": "#/$defs/ActivityEvent"
+          }
+        },
+        "required": [
+          "event_id",
+          "event"
+        ],
+        "title": "EventItem",
+        "type": "object"
+      },
+      "EventType": {
+        "enum": [
+          "app_start",
+          "app_stop",
+          "domain_query",
+          "blocked_app",
+          "blocked_domain",
+          "quota_warning",
+          "locked",
+          "unlock_request",
+          "override_granted"
+        ],
+        "title": "EventType",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "description": "Nội bộ N1 -> N3, lấy trong transaction đã kiểm tra ownership.",
+    "properties": {
+      "child_id": {
+        "format": "uuid",
+        "title": "Child Id",
+        "type": "string"
+      },
+      "timezone": {
+        "title": "Timezone",
+        "type": "string"
+      },
+      "events": {
+        "items": {
+          "$ref": "#/$defs/EventItem"
+        },
+        "title": "Events",
+        "type": "array"
+      }
+    },
+    "required": [
+      "child_id",
+      "timezone",
+      "events"
+    ],
+    "title": "ReportSource",
+    "type": "object"
+  },
+  "PolicyView": {
+    "$defs": {
+      "AppRule": {
+        "additionalProperties": false,
+        "properties": {
+          "process_name": {
+            "pattern": "^[^/\\\\:]+\\.exe$",
+            "title": "Process Name",
+            "type": "string"
+          },
+          "executable_sha256": {
+            "description": "SHA-256 hex thường, 64 ký tự",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Executable Sha256",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "allow",
+              "block"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "set_by": {
+            "format": "uuid",
+            "title": "Set By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "process_name",
+          "executable_sha256",
+          "action",
+          "reason",
+          "set_by"
+        ],
+        "title": "AppRule",
+        "type": "object"
+      },
+      "Category": {
+        "enum": [
+          "education",
+          "entertainment",
+          "social",
+          "games",
+          "age_inappropriate",
+          "unclassified"
+        ],
+        "title": "Category",
+        "type": "string"
+      },
+      "CategoryRule": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "$ref": "#/$defs/Category"
+          },
+          "action": {
+            "enum": [
+              "allow",
+              "block"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "action"
+        ],
+        "title": "CategoryRule",
+        "type": "object"
+      },
+      "DomainRule": {
+        "additionalProperties": false,
+        "properties": {
+          "domain": {
+            "title": "Domain",
+            "type": "string"
+          },
+          "include_subdomains": {
+            "default": true,
+            "title": "Include Subdomains",
+            "type": "boolean"
+          },
+          "action": {
+            "enum": [
+              "allow",
+              "block"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "set_by": {
+            "format": "uuid",
+            "title": "Set By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "action",
+          "reason",
+          "set_by"
+        ],
+        "title": "DomainRule",
+        "type": "object"
+      },
+      "PolicyInput": {
+        "additionalProperties": false,
+        "properties": {
+          "schema_version": {
+            "const": "1.0",
+            "default": "1.0",
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "quota": {
+            "$ref": "#/$defs/Quota"
+          },
+          "schedule": {
+            "$ref": "#/$defs/Schedule"
+          },
+          "app_rules": {
+            "items": {
+              "$ref": "#/$defs/AppRule"
+            },
+            "title": "App Rules",
+            "type": "array"
+          },
+          "domain_rules": {
+            "items": {
+              "$ref": "#/$defs/DomainRule"
+            },
+            "title": "Domain Rules",
+            "type": "array"
+          },
+          "category_rules": {
+            "items": {
+              "$ref": "#/$defs/CategoryRule"
+            },
+            "maxItems": 6,
+            "minItems": 6,
+            "title": "Category Rules",
+            "type": "array"
+          },
+          "safesearch": {
+            "default": true,
+            "title": "Safesearch",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "quota",
+          "schedule",
+          "app_rules",
+          "domain_rules",
+          "category_rules"
+        ],
+        "title": "PolicyInput",
+        "type": "object"
+      },
+      "Quota": {
+        "additionalProperties": false,
+        "properties": {
+          "weekday_sec": {
+            "description": "Số giây nguyên, >= 0",
+            "minimum": 0,
+            "title": "Weekday Sec",
+            "type": "integer"
+          },
+          "weekend_sec": {
+            "description": "Số giây nguyên, >= 0",
+            "minimum": 0,
+            "title": "Weekend Sec",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "weekday_sec",
+          "weekend_sec"
+        ],
+        "title": "Quota",
+        "type": "object"
+      },
+      "Schedule": {
+        "additionalProperties": false,
+        "properties": {
+          "timezone": {
+            "description": "IANA timezone, ví dụ Asia/Ho_Chi_Minh",
+            "title": "Timezone",
+            "type": "string"
+          },
+          "allowed": {
+            "description": "Thứ Hai tới Chủ nhật, mỗi ngày 48 ô nửa giờ, true=cho phép",
+            "items": {
+              "items": {
+                "type": "boolean"
+              },
+              "type": "array"
+            },
+            "maxItems": 7,
+            "minItems": 7,
+            "title": "Allowed",
+            "type": "array"
+          }
+        },
+        "required": [
+          "timezone",
+          "allowed"
+        ],
+        "title": "Schedule",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "schema_version": {
+        "const": "1.0",
+        "default": "1.0",
+        "title": "Schema Version",
+        "type": "string"
+      },
+      "child_id": {
+        "format": "uuid",
+        "title": "Child Id",
+        "type": "string"
+      },
+      "version": {
+        "minimum": 0,
+        "title": "Version",
+        "type": "integer"
+      },
+      "policy": {
+        "$ref": "#/$defs/PolicyInput"
+      }
+    },
+    "required": [
+      "child_id",
+      "version",
+      "policy"
+    ],
+    "title": "PolicyView",
+    "type": "object"
+  },
   "DeletionJob": {
     "additionalProperties": false,
     "properties": {
@@ -3713,6 +4217,21 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+            "title": "Reason"
           },
           "requested_sec": {
             "anyOf": [
@@ -4106,6 +4625,21 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+            "title": "Reason"
           },
           "requested_sec": {
             "anyOf": [

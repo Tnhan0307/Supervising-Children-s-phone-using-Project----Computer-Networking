@@ -39,7 +39,7 @@ def test_all_business_routes_have_owner_and_auth_contract():
             assert contract["owner"] in {"N1", "N3"}
             assert contract["auth"] in {"public", "parent", "viewer", "device", "reader"}
             assert "501" in operation["responses"]
-            assert contract["implemented"] is False
+            assert contract["implemented"] is (contract["owner"] == "N3")
 
 
 def test_every_business_route_fails_clearly_instead_of_fake_success():

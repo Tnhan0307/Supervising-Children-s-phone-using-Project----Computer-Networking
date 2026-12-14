@@ -18,6 +18,7 @@ Tạo lại bằng `python -m tools.export_contracts`. Ví dụ là fixture, ch�
 | `GET /api/v1/devices/{device_id}` | N1 | agent | device; Device token chỉ truy cập đúng device_id | Không body -> Device |
 | `POST /api/v1/devices/{device_id}/revoke` | N1 | dashboard | parent; Ownership qua device.child.parent_id, thu hồi toàn bộ token | Không body -> Done |
 | `PUT /api/v1/children/{child_id}/policy` | N1 | dashboard | parent; Query ownership, If-Match version; audit cùng transaction | PolicyInput -> SignedPolicy |
+| `GET /api/v1/children/{child_id}/policy` | N1 | dashboard/child-view | viewer; Query scope parent/child-view trước trả policy/version; N1 hiện thực | Không body -> PolicyView |
 | `GET /api/v1/devices/{device_id}/policy` | N1 | agent | device; Bind device_id; signed payload; reject downgrade | Không body -> SignedPolicy |
 | `POST /api/v1/devices/{device_id}/heartbeat` | N1 | agent | device; Không dùng heartbeat để cộng duration báo cáo | HeartbeatInput -> HeartbeatOutput |
 | `POST /api/v1/devices/{device_id}/events` | N1 | agent | device; Event device/child khớp token, generation barrier, unique event_id | EventBatch -> BatchReceipt |
@@ -25,6 +26,7 @@ Tạo lại bằng `python -m tools.export_contracts`. Ví dụ là fixture, ch�
 | `POST /api/v1/devices/{device_id}/commands/{command_id}/ack` | N1 | agent | device; ACK body/path cùng command_id; chỉ lệnh của device | CommandAck -> Done |
 | `POST /api/v1/devices/{device_id}/requests` | N1 | agent via IPC | device; child_id từ token; request_id unique; retry giữ nguyên body | ChildRequestInput -> ChildRequest |
 | `GET /api/v1/children/{child_id}/requests` | N1 | dashboard/child-view | viewer; Parent sở hữu child hoặc viewer bị scope đúng child | Không body -> RequestList |
+| `POST /api/v1/children/{child_id}/requests` | N1 | child-view web | viewer; CSRF, child/session/device ownership; tạo request, không áp lệnh trực tiếp | WebChildRequest -> ChildRequest |
 | `POST /api/v1/children/{child_id}/requests/{request_id}/decision` | N1 | dashboard | parent; Ownership request/child; quyết định và command cùng transaction | RequestDecision -> ChildRequest |
 | `GET /api/v1/children/{child_id}/audit` | N1 | dashboard/child-view/agent IPC | reader; Query scoped; cookie hoặc device map child-view; che source_ip cho child-view | Không body -> AuditPage |
 | `DELETE /api/v1/children/{child_id}/data` | N1 | dashboard | parent; Purge generation tăng, server purge + pending agent + tombstone | Không body -> DeletionJob |
@@ -33,6 +35,7 @@ Tạo lại bằng `python -m tools.export_contracts`. Ví dụ là fixture, ch�
 | `GET /api/v1/children/{child_id}/proxy-config` | N1 | dashboard | parent; Tùy chọn, tắt mặc định; signed-device transport chờ D10 review | Không body -> ProxyConfig |
 | `PUT /api/v1/children/{child_id}/proxy-config` | N1 | dashboard | parent; Tùy chọn; ownership + CSRF + audit; chưa phát hành tới agent | ProxyConfig -> ProxyConfig |
 | `GET /api/v1/children/{child_id}/reports` | N3 | dashboard/child-view/agent IPC | reader; ScopedSession N1 giới hạn child trước aggregation N3; cookie hoặc device read-only | Không body -> ActivityReport |
+| `GET /api/v1/children/{child_id}` | N1 | dashboard/child-view | viewer; Query scope trước trả biệt danh; ngoài scope 404 | Không body -> Child |
 
 ## POST /api/v1/auth/login
 
@@ -67,7 +70,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -125,7 +128,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -193,7 +196,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -240,7 +243,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -291,7 +294,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -362,7 +365,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -441,7 +444,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -536,7 +539,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -616,7 +619,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -686,7 +689,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -735,7 +738,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -783,7 +786,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -857,7 +860,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -1341,7 +1344,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -1769,6 +1772,473 @@ Status/error đã khai báo
 200 Successful Response, 401 UNAUTHENTICATED, 403 FORBIDDEN_OR_CSRF, 404 NOT_FOUND_OR_OUT_OF_SCOPE, 409 CONFLICT_OR_STALE_GENERATION, 410 REVOKED_OR_PURGED, 422 VALIDATION_ERROR, 429 RATE_LIMITED, 501 NOT_IMPLEMENTED, 503 SERVICE_UNAVAILABLE
 
 
+## GET /api/v1/children/{child_id}/policy
+
+Owner N1. Caller dashboard/child-view. Auth `viewer`. Query scope parent/child-view trước trả policy/version; N1 hiện thực.
+
+Timeout 10s. Retry/idempotency — GET retry 1/2/4s; không ghi dữ liệu. Schema 1.0.
+
+Các tham số ngoài body
+
+```json
+[
+  {
+    "name": "child_id",
+    "in": "path",
+    "required": true,
+    "schema": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Child Id"
+    }
+  },
+  {
+    "name": "X-CSRF-Token",
+    "in": "header",
+    "required": false,
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "X-Csrf-Token"
+    }
+  }
+]
+```
+
+Body request minh họa
+
+```json
+null
+```
+
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
+
+```json
+{
+  "schema_version": "1.0",
+  "child_id": "00000000-0000-4000-8000-000000000001",
+  "version": 1,
+  "policy": {
+    "schema_version": "1.0",
+    "quota": {
+      "weekday_sec": 5400,
+      "weekend_sec": 7200
+    },
+    "schedule": {
+      "timezone": "UTC",
+      "allowed": [
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ]
+      ]
+    },
+    "app_rules": [
+      {
+        "process_name": "notepad.exe",
+        "executable_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "action": "block",
+        "reason": "Luật mẫu trong lab",
+        "set_by": "00000000-0000-4000-8000-000000000001"
+      }
+    ],
+    "domain_rules": [
+      {
+        "domain": "example.com",
+        "include_subdomains": true,
+        "action": "block",
+        "reason": "Miền thử nghiệm trung tính",
+        "set_by": "00000000-0000-4000-8000-000000000001"
+      }
+    ],
+    "category_rules": [
+      {
+        "category": "education",
+        "action": "allow"
+      },
+      {
+        "category": "entertainment",
+        "action": "allow"
+      },
+      {
+        "category": "social",
+        "action": "allow"
+      },
+      {
+        "category": "games",
+        "action": "allow"
+      },
+      {
+        "category": "age_inappropriate",
+        "action": "allow"
+      },
+      {
+        "category": "unclassified",
+        "action": "allow"
+      }
+    ],
+    "safesearch": true
+  }
+}
+```
+
+Status/error đã khai báo
+
+200 Successful Response, 401 UNAUTHENTICATED, 403 FORBIDDEN_OR_CSRF, 404 NOT_FOUND_OR_OUT_OF_SCOPE, 409 CONFLICT_OR_STALE_GENERATION, 410 REVOKED_OR_PURGED, 422 VALIDATION_ERROR, 429 RATE_LIMITED, 501 NOT_IMPLEMENTED, 503 SERVICE_UNAVAILABLE
+
+
 ## GET /api/v1/devices/{device_id}/policy
 
 Owner N1. Caller agent. Auth `device`. Bind device_id; signed payload; reject downgrade.
@@ -1798,7 +2268,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2272,7 +2742,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2357,7 +2827,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2437,7 +2907,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2512,7 +2982,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2566,18 +3036,20 @@ Body request minh họa
   "schema_version": "1.0",
   "request_id": "00000000-0000-4000-8000-000000000001",
   "kind": "more_time",
+  "reason": "Con cần hoàn thành bài tập Toán.",
   "requested_sec": 900,
   "domain": null
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
   "schema_version": "1.0",
   "request_id": "00000000-0000-4000-8000-000000000001",
   "kind": "more_time",
+  "reason": "Con cần hoàn thành bài tập Toán.",
   "requested_sec": 900,
   "domain": null,
   "child_id": "00000000-0000-4000-8000-000000000001",
@@ -2665,7 +3137,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -2675,6 +3147,7 @@ Response hợp đồng 200 minh họa (stub thực trả501)
       "schema_version": "1.0",
       "request_id": "00000000-0000-4000-8000-000000000001",
       "kind": "more_time",
+      "reason": "Con cần hoàn thành bài tập Toán.",
       "requested_sec": 900,
       "domain": null,
       "child_id": "00000000-0000-4000-8000-000000000001",
@@ -2684,6 +3157,91 @@ Response hợp đồng 200 minh họa (stub thực trả501)
     }
   ],
   "next_cursor": null
+}
+```
+
+Status/error đã khai báo
+
+200 Successful Response, 401 UNAUTHENTICATED, 403 FORBIDDEN_OR_CSRF, 404 NOT_FOUND_OR_OUT_OF_SCOPE, 409 CONFLICT_OR_STALE_GENERATION, 410 REVOKED_OR_PURGED, 422 VALIDATION_ERROR, 429 RATE_LIMITED, 501 NOT_IMPLEMENTED, 503 SERVICE_UNAVAILABLE
+
+
+## POST /api/v1/children/{child_id}/requests
+
+Owner N1. Caller child-view web. Auth `viewer`. CSRF, child/session/device ownership; tạo request, không áp lệnh trực tiếp.
+
+Timeout 10s. Retry/idempotency — Cùng Idempotency-Key và request_id. Schema 1.0.
+
+Các tham số ngoài body
+
+```json
+[
+  {
+    "name": "child_id",
+    "in": "path",
+    "required": true,
+    "schema": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Child Id"
+    }
+  },
+  {
+    "name": "Idempotency-Key",
+    "in": "header",
+    "required": true,
+    "schema": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Idempotency-Key"
+    }
+  },
+  {
+    "name": "X-CSRF-Token",
+    "in": "header",
+    "required": false,
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "X-Csrf-Token"
+    }
+  }
+]
+```
+
+Body request minh họa
+
+```json
+{
+  "schema_version": "1.0",
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "kind": "more_time",
+  "reason": "Con cần hoàn thành bài tập Toán.",
+  "requested_sec": 900,
+  "domain": null,
+  "device_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
+
+```json
+{
+  "schema_version": "1.0",
+  "request_id": "00000000-0000-4000-8000-000000000001",
+  "kind": "more_time",
+  "reason": "Con cần hoàn thành bài tập Toán.",
+  "requested_sec": 900,
+  "domain": null,
+  "child_id": "00000000-0000-4000-8000-000000000001",
+  "device_id": "00000000-0000-4000-8000-000000000001",
+  "status": "pending",
+  "response_reason": null
 }
 ```
 
@@ -2761,13 +3319,14 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
   "schema_version": "1.0",
   "request_id": "00000000-0000-4000-8000-000000000001",
   "kind": "more_time",
+  "reason": "Con cần hoàn thành bài tập Toán.",
   "requested_sec": 900,
   "domain": null,
   "child_id": "00000000-0000-4000-8000-000000000001",
@@ -2839,7 +3398,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3325,7 +3884,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3400,7 +3959,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3463,7 +4022,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3522,7 +4081,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3619,7 +4178,7 @@ Body request minh họa
 }
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
 
 ```json
 {
@@ -3690,7 +4249,7 @@ Body request minh họa
 null
 ```
 
-Response hợp đồng 200 minh họa (stub thực trả501)
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3718,6 +4277,67 @@ Response hợp đồng 200 minh họa (stub thực trả501)
       "query_count": 1
     }
   ]
+}
+```
+
+Status/error đã khai báo
+
+200 Successful Response, 401 UNAUTHENTICATED, 403 FORBIDDEN_OR_CSRF, 404 NOT_FOUND_OR_OUT_OF_SCOPE, 409 CONFLICT_OR_STALE_GENERATION, 410 REVOKED_OR_PURGED, 422 VALIDATION_ERROR, 429 RATE_LIMITED, 501 NOT_IMPLEMENTED, 503 SERVICE_UNAVAILABLE
+
+
+## GET /api/v1/children/{child_id}
+
+Owner N1. Caller dashboard/child-view. Auth `viewer`. Query scope trước trả biệt danh; ngoài scope 404.
+
+Timeout 10s. Retry/idempotency — GET retry 1/2/4s. Schema 1.0.
+
+Các tham số ngoài body
+
+```json
+[
+  {
+    "name": "child_id",
+    "in": "path",
+    "required": true,
+    "schema": {
+      "type": "string",
+      "format": "uuid",
+      "title": "Child Id"
+    }
+  },
+  {
+    "name": "X-CSRF-Token",
+    "in": "header",
+    "required": false,
+    "schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "X-Csrf-Token"
+    }
+  }
+]
+```
+
+Body request minh họa
+
+```json
+null
+```
+
+Response 200 minh họa. Route đang chờ hiện thực, trả501.
+
+```json
+{
+  "schema_version": "1.0",
+  "display_name": "Biệt danh lab",
+  "child_id": "00000000-0000-4000-8000-000000000001",
+  "parent_id": "00000000-0000-4000-8000-000000000001"
 }
 ```
 

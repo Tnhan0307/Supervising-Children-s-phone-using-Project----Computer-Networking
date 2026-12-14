@@ -1,12 +1,22 @@
 # OpenGuard Kids
 
-Bộ khung đồ án Mạng máy tính cho nhóm 3 người. Hỗ trợ phụ huynh đồng hành cùng trẻ trên máy Windows lab có sự đồng ý và giao diện minh bạch.
+Đồ án Mạng máy tính cho nhóm 3 người. Hỗ trợ phụ huynh đồng hành cùng trẻ trên máy Windows lab có sự đồng ý và giao diện minh bạch.
 
 ## Trạng thái hiện tại
 
-Đã có DTO/validation, public interfaces, router có input/output model, OpenAPI, fixtures/fakes và kiểm thử hợp đồng. Các chức năng auth, DNS, quota, khóa máy, chặn tiến trình, DB, IPC và UI đang chờ chủ phần hiện thực. Endpoint nghiệp vụ trả `501 NOT_IMPLEMENTED`; WebSocket đóng với code 1008. `/healthz` chỉ phản ánh khung import được.
+Phần người 3 đã có dashboard phụ huynh, góc của con, form luật/lịch, yêu cầu có lý do, báo cáo/CSV/in PDF, lịch sử thay đổi, tray UI/IPC client và thuật toán reporting. Có preview loopback riêng với dữ liệu hư cấu để thao tác. Nền kem, chữ đen Segoe UI Semibold/Bold, burgundy `#800020`, nút nổi và sidebar thu gọn.
 
-Đề xuất web dùng Jinja2 + HTMX để giảm số toolchain. Tray dùng PySide6 `QSystemTrayIcon` trong user session. Service LocalSystem và tray giao tiếp bằng named pipe được kiểm tra SID/session từ Windows. Các lựa chọn này cần nhóm review trong [DECISIONS](docs/DECISIONS.md).
+Server auth/DB/DNS, Windows Service/enforcement và IPC server vẫn cần N1/N2 hiện thực/tích hợp. Route control còn stub trả `501 NOT_IMPLEMENTED`; reporting có logic thật nhưng live vẫn cần adapter/auth N1. `/healthz` chưa xác nhận hệ thống nghiệp vụ sẵn sàng. Tray native chưa kiểm chứng với service thật. Dataset có 246 ứng viên, còn chờ duyệt nội dung và đo DNS thực.
+
+## Xem phần người 3 ngay
+
+Sau khi cài môi trường ở bên dưới, chạy `python -m dashboard.preview` bằng Python trong venv. Mở `http://127.0.0.1:8765/`. Dữ liệu ngày mẫu 10/12/2026 lưu trong `work/preview-data.json`. Đây là bản mô phỏng một process, không dùng cho trẻ thật. Không cần quyền admin hoặc npm build.
+
+- [Hướng dẫn chạy, bàn giao N1/N2 và video](docs/PERSON3_RUNBOOK.md)
+- [Giải thích từng cụm code và ví dụ](docs/PERSON3_CODE_GUIDE.md)
+- [32 câu luyện vấn đáp](docs/PERSON3_VIVA.md)
+
+Web dùng Jinja2 + JavaScript modules; tray dùng PySide6 trong user session. Named pipe live giữ hợp đồng kiểm tra peer của N1/N2 theo [DECISIONS](docs/DECISIONS.md).
 
 ## Cài và kiểm tra khung
 
@@ -15,8 +25,8 @@ Chạy PowerShell tại gốc repo, Python 3.11+ có trên PATH.
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m tools.export_contracts
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m tools.check_scaffold
 .\.venv\Scripts\python.exe -m uvicorn server.app:create_app --factory --host 127.0.0.1 --port 8000
 ```

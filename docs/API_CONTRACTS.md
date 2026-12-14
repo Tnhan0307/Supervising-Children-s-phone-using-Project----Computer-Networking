@@ -82,3 +82,11 @@ Request more_time có requested_sec, wrong_block có domain chuẩn hóa; không
 - [Chứng chỉ proxy lab](https://docs.mitmproxy.org/stable/concepts/certificates/).
 
 Các nguồn trên hỗ trợ thiết kế API và adapter; chưa chứng minh sản phẩm đáp ứng bảo mật hay nghiệm thu.
+
+## Phần bổ sung N3 ngày 10/12/2026
+
+HTML tại /, /reports, /policies, /requests, /devices, /audit, /privacy, /child, /login và assets không xuất hiện trong OpenAPI nghiệp vụ. Dữ liệu đi qua cùng-origin /api/v1 với cookie/CSRF của N1. Preview là app riêng chỉ mở loopback, không thay cơ chế auth live.
+
+GET child profile và GET policy/version trả Child/PolicyView; POST child web request nhận WebChildRequest (device_id + input request), phải kiểm tra child/session/device ownership. Các route này do N1 hiện thực trong ui_contracts. ChildRequestInput có reason optional cho dữ liệu cũ, tối đa500 ký tự; UI mới bắt buộc. N1/N2 chuyển đầy đủ field này. Xem [API_REFERENCE](API_REFERENCE.md) và [INTEGRATION](INTEGRATION.md).
+
+ScopedSession.read_activity trả ReportSource đã authorize. Timezone từ policy đáng tin. Phải trả đoạn app_stop giao range kể cả kết thúc ngoài range. N3 tổng hợp, không mở DB/session/auth thứ hai. Report không gán thời lượng cho domain_query; tổng nhiều máy là device usage.

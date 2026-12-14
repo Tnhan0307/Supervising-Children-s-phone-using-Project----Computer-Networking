@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openguard-kids"
 version = "0.1.0"
-description = "Bộ khung hợp đồng OpenGuard Kids, nghiệp vụ đang chờ hiện thực"
+description = "OpenGuard Kids - dashboard, reporting và hợp đồng agent/server"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115,<1", "pydantic>=2.10,<3", "sqlalchemy>=2,<3",
@@ -19,6 +19,9 @@ proxy = ["mitmproxy>=11,<13"]
 
 [tool.setuptools.packages.find]
 include = ["shared*", "server*", "agent*", "dashboard*"]
+
+[tool.setuptools.package-data]
+dashboard = ["templates/*.html", "static/*.js", "static/*.css", "package.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

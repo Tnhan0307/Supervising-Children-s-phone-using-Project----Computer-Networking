@@ -1,11 +1,22 @@
-# Dataset mẫu và yêu cầu cuối
+# Dữ liệu phân loại và fixture kiểm thử
 
-`classification.sample.json` có3miền trung tính để kiểm tra schema, tất cả unclassified và chưa review. Không coi là dữ liệu phân loại thực. `test_domains.sample.csv` chỉ minh họa cột, không thỏa bộ50/20giáo dục.
+Cập nhật 10/12/2026. Các file `.sample` cũ chỉ phục vụ schema. Bộ ứng viên mới nằm trong `classification.json`, `test_domains.csv` và `source_review.json`.
 
-N3 chuẩn bị classification>=200 unique domains với category một trong6enum, nguồn và reviewed=true sau kiểm tra. Dữ liệu cần kiểm tra IDNA/PSL, không tự lấy hai nhãn cuối. Tạo testset60unique theo phụ lục: education20, entertainment10, social8, games7, DoH5, simulated-block10. Đánh dấu `in_test50` sao cho50unique và `education_control`20unique nằm trong50. Ghi denominator cho kết quả>=95% blocked và0FP.
+`classification.json` có **246 unique records** thuộc đủ sáu Category. 236 miền công khai là ứng viên có nguồn URL, 10 miền `.test` mô phỏng age_inappropriate. Tất cả giữ `reviewed=false` vì kiểm tra HTTP/tiêu đề không thay thế review nội dung theo lứa tuổi. Không có miền người lớn thật, không truy cập nội dung đó để test.
 
-Nguồn miền phải công khai/an toàn, không miền người lớn thật. Category age_inappropriate dùng miền mô phỏng trung tính cho test, không truy cập nội dung người lớn. `.test` chỉ dùng fixture/local resolver lab, không tính là miền công khai đã xác minh cho nghiệm thu. `example.com` có thể dùng minh họa trung tính nhưng không bịa nó là cổng giáo dục.
+| Nhóm test | Số miền | Trong bộ 50 công khai | Kỳ vọng theo policy fixture |
+|---|---:|---|---|
+| Giáo dục | 20 | Có, đồng thời là education_control | allow |
+| Giải trí | 10 | Có | allow |
+| Mạng xã hội | 8 | Có | block |
+| Trò chơi | 7 | Có | block |
+| DoH endpoint | 5 | Có | block theo danh sách endpoint cần N1 áp dụng |
+| Chặn mô phỏng `.test` | 10 | Không | block trong lab |
 
-Default policy6-11 đề xuất education/entertainment allow, social/games/age_inappropriate/unclassified block. Exempt list ưu tiên cao nhất. N1/N3 cần duyệt, giải thích giới hạn và xử lý nội dung chưa phân loại; đây là đề xuất, không phải taxonomy đã được xác minh.
+Các cột in_test50, education_control, public_domain, expected_block giữ mẫu số rõ ràng. Bộ testset là fixture với kỳ vọng theo policy, không phải số đo thực tế hoặc xác nhận an toàn chung của từng site. Miền public có thể đổi nội dung hoặc trả 403/timeout; nhóm phải duyệt lại trước nghiệm thu.
 
-Danh sách miễn chặn trường/111/khẩn cấp phải thu thập và xác minh nguồn riêng, chưa có trong sample. SafeSearch mapping và DoH endpoint list cũng cần nguồn/phiên bản/ngày review khi hiện thực. DomainRecord schema được exporter sinh tại `domain_record.schema.json`.
+`source_review.json` lưu HTTP status/title/final URL hoặc tên lỗi ở lần kiểm tra ngày 10/12. Trường scope ghi rõ giới hạn. Đại học Huế thay cho miền qu.edu.vn chưa xác định. Không tự đổi reviewed=true khi chỉ thấy HTTP 200.
+
+N1/N3 cần kiểm tra PSL/IDNA và phạm vi subdomain, xác minh category, ghi reviewer/ngày và lấy phiên bản dữ liệu được duyệt. Không tự tách hai nhãn cuối vì có public suffix nhiều nhãn như .edu.vn. Thu thập danh sách miễn chặn trường/111/khẩn cấp riêng với nguồn; nhóm education không tự động là exempt list đầy đủ.
+
+Đo tỷ lệ lọc trên máy lab bằng DNS core thật của N1, công bố policy và mẫu số blocked/control. Các domain .test chỉ dùng local fixture/resolver lab, không tính thành miền công khai đã xác minh. Chưa có kết quả >=95% hoặc 0 false positive trong bộ dữ liệu hiện tại. Xem [TEST_PLAN](../docs/TEST_PLAN.md).

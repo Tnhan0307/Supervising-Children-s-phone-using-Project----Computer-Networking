@@ -38,7 +38,7 @@ def reference_text(spec, examples):
                             f'Timeout {contract["timeout_sec"]}s. Retry/idempotency — {contract["retry"]}. Schema {contract["schema_version"]}.', "",
                             "Các tham số ngoài body", "", "```json", json.dumps(op.get("parameters", []), ensure_ascii=False, indent=2), "```", "",
                             "Body request minh họa", "", "```json", json.dumps(examples.get(request_name), ensure_ascii=False, indent=2), "```", "",
-                            "Response hợp đồng 200 minh họa (stub thực trả501)", "", "```json", json.dumps(examples[response_name], ensure_ascii=False, indent=2), "```", "",
+                            "Response 200 minh họa. " + ("Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live." if contract.get("implemented") else "Route đang chờ hiện thực, trả501."), "", "```json", json.dumps(examples[response_name], ensure_ascii=False, indent=2), "```", "",
                             "Status/error đã khai báo", "", ", ".join(f'{code} {meta["description"]}' for code,meta in op["responses"].items()), ""])
     return "\n".join(lines + details).rstrip() + "\n"
 

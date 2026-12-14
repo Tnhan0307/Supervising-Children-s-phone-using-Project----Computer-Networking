@@ -5,7 +5,7 @@ from uuid import UUID
 from shared.models import (
     ActivityReport, BatchReceipt, Category, Command, CommandAck, DNSQuery, DNSResult,
     EventBatch, IPCRequest, IPCResponse, Policy, Principal, ProxyDecision,
-    SafeSearchMapping, SignedPolicy,
+    ReportSource, SafeSearchMapping, SignedPolicy,
 )
 
 
@@ -30,8 +30,14 @@ class EventRepository(Protocol):
 
 class ScopedSession(Protocol):
     """N1 hiện thực query được giới hạn bởi principal trước khi tổng hợp."""
-    def report_for_child(self, principal: Principal, child_id: UUID,
-                         start_day: str, end_day: str) -> ActivityReport: ...
+    def read_activity(self, principal: Principal, child_id: UUID,
+                      start_day: str, end_day: str) -> ReportSource:
+        """Authorize trước query; trả segment chồng khoảng ngày và sự kiện trong khoảng.
+
+        N1 lấy timezone từ policy, không lấy timezone từ input của browser.
+        Ngoài ownership phải raise HTTPException(404), kể cả child không có event.
+        """
+        ...
 
 
 class IPCClient(Protocol):

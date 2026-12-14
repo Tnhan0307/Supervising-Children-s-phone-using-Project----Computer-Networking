@@ -1,0 +1,61 @@
+domain,test_group,expected_block,in_test50,education_control,public_domain,source
+hcmus.edu.vn,education,false,true,true,true,https://hcmus.edu.vn/
+hcmut.edu.vn,education,false,true,true,true,https://hcmut.edu.vn/
+uit.edu.vn,education,false,true,true,true,https://uit.edu.vn/
+hcmiu.edu.vn,education,false,true,true,true,https://hcmiu.edu.vn/
+uel.edu.vn,education,false,true,true,true,https://uel.edu.vn/
+hcmue.edu.vn,education,false,true,true,true,https://hcmue.edu.vn/
+hcmute.edu.vn,education,false,true,true,true,https://hcmute.edu.vn/
+ueh.edu.vn,education,false,true,true,true,https://ueh.edu.vn/
+tdtu.edu.vn,education,false,true,true,true,https://tdtu.edu.vn/
+ctu.edu.vn,education,false,true,true,true,https://ctu.edu.vn/
+hus.vnu.edu.vn,education,false,true,true,true,https://hus.vnu.edu.vn/
+hust.edu.vn,education,false,true,true,true,https://hust.edu.vn/
+ptit.edu.vn,education,false,true,true,true,https://ptit.edu.vn/
+neu.edu.vn,education,false,true,true,true,https://neu.edu.vn/
+vnu.edu.vn,education,false,true,true,true,https://vnu.edu.vn/
+hnue.edu.vn,education,false,true,true,true,https://hnue.edu.vn/
+agu.edu.vn,education,false,true,true,true,https://agu.edu.vn/
+hueuni.edu.vn,education,false,true,true,true,https://hueuni.edu.vn/
+dtu.edu.vn,education,false,true,true,true,https://dtu.edu.vn/
+qnu.edu.vn,education,false,true,true,true,https://qnu.edu.vn/
+pbskids.org,entertainment,false,true,false,true,https://pbskids.org/
+disney.com,entertainment,false,true,false,true,https://disney.com/
+lego.com,entertainment,false,true,false,true,https://lego.com/
+nickjr.com,entertainment,false,true,false,true,https://nickjr.com/
+cartoonnetwork.com,entertainment,false,true,false,true,https://cartoonnetwork.com/
+sesamestreet.org,entertainment,false,true,false,true,https://sesamestreet.org/
+funbrain.com,entertainment,false,true,false,true,https://funbrain.com/
+highlightskids.com,entertainment,false,true,false,true,https://highlightskids.com/
+storylineonline.net,entertainment,false,true,false,true,https://storylineonline.net/
+storynory.com,entertainment,false,true,false,true,https://storynory.com/
+facebook.com,social,true,true,false,true,https://facebook.com/
+instagram.com,social,true,true,false,true,https://instagram.com/
+tiktok.com,social,true,true,false,true,https://tiktok.com/
+reddit.com,social,true,true,false,true,https://reddit.com/
+discord.com,social,true,true,false,true,https://discord.com/
+x.com,social,true,true,false,true,https://x.com/
+threads.net,social,true,true,false,true,https://threads.net/
+linkedin.com,social,true,true,false,true,https://linkedin.com/
+minecraft.net,games,true,true,false,true,https://minecraft.net/
+roblox.com,games,true,true,false,true,https://roblox.com/
+steampowered.com,games,true,true,false,true,https://steampowered.com/
+epicgames.com,games,true,true,false,true,https://epicgames.com/
+itch.io,games,true,true,false,true,https://itch.io/
+nintendo.com,games,true,true,false,true,https://nintendo.com/
+chess.com,games,true,true,false,true,https://chess.com/
+dns.google,doh_endpoint,true,true,false,true,https://dns.google/
+cloudflare-dns.com,doh_endpoint,true,true,false,true,https://cloudflare-dns.com/
+mozilla.cloudflare-dns.com,doh_endpoint,true,true,false,true,https://mozilla.cloudflare-dns.com/
+dns.quad9.net,doh_endpoint,true,true,false,true,https://dns.quad9.net/
+doh.opendns.com,doh_endpoint,true,true,false,true,https://doh.opendns.com/
+blocked-01.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-02.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-03.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-04.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-05.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-06.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-07.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-08.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-09.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"
+blocked-10.example.test,simulated_block,true,false,false,false,"fixture lab, không DNS công khai"

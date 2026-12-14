@@ -375,9 +375,21 @@ class BatchReceipt(Envelope):
 class ChildRequestInput(Envelope):
     request_id: UUID
     kind: Literal["more_time", "wrong_block"]
+    reason: str | None = Field(
+        default=None, min_length=1, max_length=500,
+        description="Lý do trẻ gửi; optional để đọc dữ liệu v1 cũ, UI mới yêu cầu nhập",
+    )
     requested_sec: Annotated[int, Field(strict=True, ge=1, le=7200)] | None = None
     domain: str | None = None
 
+    @field_validator("reason")
+    @classmethod
+    def request_reason(cls, value):
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise ValueError("Lý do không được chỉ có khoảng trắng")
+        return value
     @model_validator(mode="after")
     def request_shape(self):
         if self.kind == "more_time":
@@ -395,6 +407,10 @@ class ChildRequest(ChildRequestInput):
     device_id: UUID
     status: Literal["pending", "approved", "denied"]
     response_reason: str | None = Field(default=None, max_length=240)
+
+
+class WebChildRequest(ChildRequestInput):
+    device_id: UUID
 
 
 class RequestList(Envelope):
@@ -453,6 +469,19 @@ class ActivityReport(Envelope):
     top_apps: list[TopSubject] = Field(max_length=10)
     top_domains: list[TopSubject] = Field(max_length=10)
     # DNS query count không được suy ra thời lượng ở một trang.
+
+
+class ReportSource(DTO):
+    """Nội bộ N1 -> N3, lấy trong transaction đã kiểm tra ownership."""
+    child_id: UUID
+    timezone: str
+    events: list[EventItem]
+
+
+class PolicyView(Envelope):
+    child_id: UUID
+    version: int = Field(strict=True, ge=0)
+    policy: PolicyInput
 
 
 class DeletionJob(Envelope):

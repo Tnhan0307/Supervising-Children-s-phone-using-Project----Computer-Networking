@@ -26,3 +26,13 @@ Mọi dòng dưới đây là đề xuất của bộ khung, chưa ghi nhận nh
 - Nghị định 13/2023 được đề viện dẫn; luật hiện hành và căn cứ áp dụng chưa được kiểm chứng trong khung. Nhóm bổ sung nguồn pháp lý khi viết báo cáo.
 - Mục "ghi sự kiện chỉnh đồng hồ/gỡ ứng dụng" trong mô tả không có enum tương ứng ở F3. Đề xuất ghi trong log kỹ thuật cục bộ tối thiểu, không thêm activity enum. Cần hỏi giảng viên nếu yêu cầu upload loại sự kiện mới.
 - Máy sạch cài dưới 15 phút, 15 unit/5 integration, 30 mẫu mỗi phép đo và video 5-7 phút là mục tiêu cuối. Khung chưa đạt nghiệm thu sản phẩm.
+
+## Quyết định hiện thực N3 ngày 10/12/2026
+
+- D15: Jinja2 + JavaScript ES modules thay đề xuất HTMX ban đầu. Không npm build; UI dùng JSON DTO cùng origin, backend auth/DB N1 giữ nguyên ownership.
+- D16: Nền kem, chữ đen Segoe UI Semibold/Bold, burgundy #800020; nút nổi có cạnh/bóng theo phản hồi người dùng. Sidebar216→68px, localStorage chỉ lưu preference. Motion tôn trọng reduced-motion.
+- D17: ScopedSession trả ReportSource có timezone/events để N3 tổng hợp độc lập. N1 authorize trước query và lấy đoạn giao range. Chống replay/conflict và cắt overlap per device, tổng nhiều máy là device usage.
+- D18: Preview một process tách khỏi server live; tray demo gọi API preview chung để tránh hai JSON store ghi đè nhau. Pending command/purge không được diễn giải thành ACK.
+- D19: reason của trẻ optional ở wire DTO v1 để đọc bản cũ; UI mới bắt buộc 1–500 ký tự. response_reason thuộc người phản hồi. N1/N2 cần review storage/protocol trước tích hợp.
+
+Hướng dẫn học được lưu trong [CODE_GUIDE](PERSON3_CODE_GUIDE.md); các quyết định trên chưa đại diện việc cả nhóm đã review hoặc nghiệm thu live.

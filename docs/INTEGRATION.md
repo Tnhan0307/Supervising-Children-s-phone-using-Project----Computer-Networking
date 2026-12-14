@@ -29,3 +29,13 @@ Khi một chức năng chưa làm, trả 501 hoặc NotImplementedError với ow
 Chỉ trên máy/VM đã đồng ý, snapshot trước khi thay DNS/ACL/service/certificate. N2 viết cài/gỡ và khôi phục cấu hình cũ, thử account child không admin, reboot/logoff/UI crash. DNS không có upstream về chính listener. Khi UI mất, có cách hoàn nguyên DNS/proxy để không làm hỏng mạng. Không có lệnh thay cấu hình thật trong bộ khung.
 
 HTMX được phục vụ local khi UI hiện thực, tránh analytics/CDN nhận metadata của trẻ. App skeleton hiện chỉ API và docs, chưa có trang web hoàn chỉnh.
+
+## Bàn giao N3 ngày 10/12/2026
+
+N3 đã hiện thực dashboard, child web, tray UI/client và aggregate_report, dùng app preview riêng để thử độc lập. N1/N2 đọc [RUNBOOK](PERSON3_RUNBOOK.md) mục bàn giao để nối live. Không import dashboard.preview vào server sản phẩm.
+
+Thay đổi interface ScopedSession từ report_for_child sang `read_activity(...) -> ReportSource`: adapter N1 authorize trước query, trả timezone tin cậy và app_stop segment giao khoảng ngày, không chỉ event có ts trong range. Logic aggregate nằm ở N3. Thêm PolicyView, GET một hồ sơ, GET policy/version và POST child web request trong ui_contracts. Các route mới của N1 vẫn stub.
+
+ChildRequestInput thêm `reason` tối đa 500 ký tự, trim/không chấp nhận chuỗi trắng, optional để đọc v1 cũ. Web/tray mới bắt buộc nhập lý do. N1 lưu và trả reason cùng ChildRequest; N2 chuyển field qua pipe DTO. response_reason giữ riêng cho phụ huynh. Cập nhật DB migration/serializer, exporter và contract tests trước ghép.
+
+Tray demo gọi API preview để dùng cùng dữ liệu với web. Tray live dùng pipe byte stream 4-byte LE length + JSON, verify server PID/LocalSystem/path/hash; N2 cần cung cấp executable/config tin cậy và test tài khoản thường. Còn chờ test native/service, query ownership DB thật, TLS, DNS, ACK và offline purge.
