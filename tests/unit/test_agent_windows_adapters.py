@@ -1,0 +1,326 @@
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from agent.config import PipePeerIdentity, ProcessSnapshot
+from agent.crypto import LocalSecretBox
+from agent.windows import (
+    WindowsAclManager,
+    WindowsDPAPIProtector,
+    WindowsDnsConfigManager,
+    WindowsPipeSecurity,
+    WindowsProcessInspector,
+    WindowsSessionMonitor,
+    WindowsWorkstationLocker,
+    _pipe_client_access_mask,
+)
+
+
+def test_passive_import_loads_no_os_modules():
+    for mod_name in ("win32crypt", "win32security", "win32pipe", "win32gui", "win32process", "win32service", "win32serviceutil", "psutil"):
+        assert mod_name not in sys.modules
+
+
+def test_dpapi_protector_roundtrip_and_local_secret_box_integration():
+    calls: list[tuple[str, int]] = []
+
+    class _FakeDPAPI:
+        def protect(self, data: bytes, description: str, entropy, flags: int) -> bytes:
+            calls.append(("protect", flags))
+            assert description == "OpenGuardKids"
+            return b"DPAPI:" + bytes(b ^ 0x3C for b in data)
+
+        def unprotect(self, blob: bytes, entropy, flags: int) -> bytes:
+            calls.append(("unprotect", flags))
+            assert blob.startswith(b"DPAPI:")
+            return bytes(b ^ 0x3C for b in blob[6:])
+
+    protector = WindowsDPAPIProtector(dpapi_backend=_FakeDPAPI())
+    assert protector.local_machine is False
+    box = LocalSecretBox(protector)
+    sealed = box.seal_text("top-secret-token")
+    assert b"top-secret-token" not in sealed
+    assert box.open_text(sealed) == "top-secret-token"
+    assert calls == [("protect", 0x01), ("unprotect", 0x01)]
+
+    calls.clear()
+    machine_protector = WindowsDPAPIProtector(local_machine=True, dpapi_backend=_FakeDPAPI())
+    machine_protector.protect(b"abc")
+    assert calls == [("protect", 0x05)]
+
+    with pytest.raises(ValueError):
+        protector.unprotect(b"")
+
+
+def test_acl_manager_enforces_system_admin_only_and_public_read_file(tmp_path):
+    recorded: list[tuple[Path, tuple, bool]] = []
+
+    class _FakeSec:
+        def apply_protected_dacl(self, target: Path, entries: tuple, inherit: bool) -> None:
+            recorded.append((target, entries, inherit))
+
+    mgr = WindowsAclManager(security_backend=_FakeSec())
+    data_dir = tmp_path / "progdata"
+    mgr.ensure_programdata_acl(data_dir)
+    assert data_dir.is_dir()
+    assert recorded[0] == (data_dir, (("S-1-5-18", "full"), ("S-1-5-32-544", "full")), True)
+
+    pub_file = data_dir / "device_public.json"
+    pub_file.write_text('{"device_id":"abc"}\n', encoding="utf-8")
+    mgr.allow_public_file_read(pub_file)
+    assert recorded[1] == (
+        pub_file,
+        (("S-1-5-18", "full"), ("S-1-5-32-544", "full"), ("S-1-5-32-545", "read")),
+        False,
+    )
+
+
+def test_pipe_security_validates_sid_and_always_reverts_to_self_on_error():
+    events: list[tuple] = []
+
+    class _FakePipeSec:
+        def __init__(self, fail_read: bool = False) -> None:
+            self.fail_read = fail_read
+
+        def build_pipe_security_attributes(self, child_sid: str, allowed: tuple, flags: int):
+            events.append(("sa", child_sid, allowed, flags))
+            return {"allowed": allowed, "flags": flags}
+
+        def impersonate_named_pipe_client(self, handle) -> None:
+            events.append(("impersonate", handle))
+
+        def read_thread_token_identity(self):
+            events.append(("read_token",))
+            if self.fail_read:
+                raise PermissionError("token denied")
+            return "S-1-5-21-100-1001", 2, False
+
+        def revert_to_self(self) -> None:
+            events.append(("revert",))
+
+    sec = WindowsPipeSecurity(security_backend=_FakePipeSec(fail_read=False))
+    with pytest.raises(ValueError):
+        sec.create_pipe_security_attributes("not-a-sid")
+    sa = sec.create_pipe_security_attributes("S-1-5-21-100-1001")
+    assert sa == {
+        "allowed": ("S-1-5-18", "S-1-5-32-544", "S-1-5-21-100-1001"),
+        "flags": 0x00000008,
+    }
+    assert (_pipe_client_access_mask(0x00120089, 0x00120116) & 0x0004) == 0
+    sa_dup = sec.create_pipe_security_attributes("S-1-5-18")
+    assert sa_dup["allowed"] == ("S-1-5-18", "S-1-5-32-544")
+    peer = sec.authenticate_peer(object())
+    assert isinstance(peer, PipePeerIdentity)
+    assert (peer.sid, peer.session_id, peer.is_admin) == ("S-1-5-21-100-1001", 2, False)
+    assert events[-1] == ("revert",)
+
+    events.clear()
+    sec_err = WindowsPipeSecurity(security_backend=_FakePipeSec(fail_read=True))
+    with pytest.raises(PermissionError):
+        sec_err.authenticate_peer(object())
+    assert [e[0] for e in events] == ["impersonate", "read_token", "revert"]
+
+
+def test_process_inspector_session_monitor_wraparound_and_workstation_locker():
+    killed: list[int] = []
+    fg_snap = ProcessSnapshot(pid=1234, process_name="notepad.exe", executable_path=Path(r"C:\Windows\notepad.exe"))
+
+    class _FakeProcBackend:
+        def get_foreground_process(self):
+            return fg_snap
+
+        def list_running_processes(self):
+            return [fg_snap]
+
+        def terminate_process(self, pid: int) -> None:
+            killed.append(pid)
+
+    inspector = WindowsProcessInspector(inspector_backend=_FakeProcBackend())
+    with pytest.raises(ValueError):
+        WindowsProcessInspector(terminate_timeout_sec=False)
+    with pytest.raises(ValueError):
+        WindowsProcessInspector(terminate_timeout_sec=0)
+    assert inspector.get_foreground_process() is fg_snap
+    assert inspector.list_running_processes() == [fg_snap]
+    inspector.terminate_process(1234)
+    assert killed == [1234]
+    with pytest.raises(ValueError):
+        inspector.terminate_process(False)
+    with pytest.raises(ValueError):
+        inspector.terminate_process(0)
+
+    class _FakeSessionBackend:
+        def __init__(self, cur_tick, last_tick, session_id, locked):
+            self.cur_tick = cur_tick
+            self.last_tick = last_tick
+            self.session_id = session_id
+            self.locked = locked
+
+        def get_last_input_ticks(self):
+            return self.cur_tick, self.last_tick
+
+        def get_active_console_session_id(self):
+            return self.session_id
+
+        def is_session_locked(self):
+            return self.locked
+
+    mon = WindowsSessionMonitor(session_backend=_FakeSessionBackend(0x00000100, 0xFFFFFF00, 0xFFFFFFFF, True))
+    assert mon.get_idle_seconds() == pytest.approx(0.512)
+    assert mon.get_active_console_session_id() is None
+    assert mon.is_session_locked() is True
+
+    class _FakeLocker:
+        def __init__(self, ok: bool) -> None:
+            self.ok = ok
+            self.calls = 0
+
+        def lock_workstation(self) -> bool:
+            self.calls += 1
+            return self.ok
+
+    ok_locker = _FakeLocker(True)
+    WindowsWorkstationLocker(locker_backend=ok_locker).lock_workstation()
+    assert ok_locker.calls == 1
+    with pytest.raises(OSError):
+        WindowsWorkstationLocker(locker_backend=_FakeLocker(False)).lock_workstation()
+
+
+def test_dns_config_manager_snapshot_no_overwrite_apply_flush_and_idempotent_rollback(tmp_path):
+    backup_path = tmp_path / "dns_backup.json"
+    commands: list[list[str]] = []
+    state = {
+        "query_json": json.dumps([
+            {"interface_index": 7, "alias": "Wi-Fi", "mode": "dhcp", "servers": ["192.168.1.1"]},
+            {"interface_index": 12, "alias": "Ethernet", "mode": "static", "servers": ["8.8.8.8", "1.1.1.1"]},
+        ]),
+        "fail_idx_12_set": False,
+        "fail_idx_12_rollback": False,
+        "fail_flush": False,
+    }
+
+    def fake_runner(args: list[str]) -> str:
+        commands.append(args)
+        joined = " ".join(args)
+        if "ConvertTo-Json" in joined:
+            return state["query_json"]
+        if state["fail_flush"] and args == ["ipconfig", "/flushdns"]:
+            raise RuntimeError("dnscache stopped")
+        if state["fail_idx_12_set"] and "-InterfaceIndex 12 -ServerAddresses ('127.0.0.1')" in joined:
+            raise RuntimeError("adapter busy")
+        if state["fail_idx_12_rollback"] and "-InterfaceIndex 12 -ServerAddresses ('8.8.8.8','1.1.1.1')" in joined:
+            raise RuntimeError("rollback failed")
+        return ""
+
+    mgr = WindowsDnsConfigManager(backup_path, command_runner=fake_runner)
+    mgr.snapshot_dns_config()
+    saved = json.loads(backup_path.read_text(encoding="utf-8"))
+    assert len(saved["adapters"]) == 2
+
+    # Gọi lại snapshot không được ghi đè backup gốc bằng 127.0.0.1.
+    state["query_json"] = json.dumps({"interface_index": 7, "alias": "Wi-Fi", "mode": "static", "servers": ["127.0.0.1"]})
+    mgr.snapshot_dns_config()
+    saved_again = json.loads(backup_path.read_text(encoding="utf-8"))
+    assert saved_again == saved
+
+    with pytest.raises(ValueError):
+        mgr.apply_local_dns("not-an-ip")
+
+    commands.clear()
+    mgr.apply_local_dns("127.0.0.1")
+    joined_cmds = [" ".join(c) for c in commands]
+    assert any("-InterfaceIndex 7 -ServerAddresses ('127.0.0.1')" in c for c in joined_cmds)
+    assert any("-InterfaceIndex 12 -ServerAddresses ('127.0.0.1')" in c for c in joined_cmds)
+    assert commands[-1] == ["ipconfig", "/flushdns"]
+
+    commands.clear()
+    mgr.rollback_dns_config()
+    joined_rb = [" ".join(c) for c in commands]
+    assert any("Get-NetAdapter -InterfaceIndex 7 -ErrorAction SilentlyContinue" in c and "-ResetServerAddresses" in c for c in joined_rb)
+    assert any("Get-NetAdapter -InterfaceIndex 12 -ErrorAction SilentlyContinue" in c and "-ServerAddresses ('8.8.8.8','1.1.1.1')" in c for c in joined_rb)
+    assert commands[-1] == ["ipconfig", "/flushdns"]
+    assert not backup_path.exists()
+    commands.clear()
+    mgr.rollback_dns_config()
+    assert commands == []
+
+    state["query_json"] = ""
+    mgr.snapshot_dns_config()
+    assert not backup_path.exists()
+    state["query_json"] = json.dumps({"interface_index": 7, "alias": "Wi-Fi", "mode": "static", "servers": ["127.0.0.1"]})
+    mgr.snapshot_dns_config()
+    saved_norm = json.loads(backup_path.read_text(encoding="utf-8"))["adapters"][0]
+    assert saved_norm["mode"] == "dhcp" and saved_norm["servers"] == []
+    mgr.rollback_dns_config()
+
+    state["query_json"] = json.dumps({"interface_index": 7, "alias": "Wi-Fi", "mode": "static", "servers": "8.8.8.8"})
+    mgr.snapshot_dns_config()
+    saved_single = json.loads(backup_path.read_text(encoding="utf-8"))["adapters"][0]
+    assert saved_single["interface_index"] == 7 and saved_single["servers"] == ["8.8.8.8"]
+    state["fail_flush"] = True
+    commands.clear()
+    mgr.apply_local_dns("127.0.0.1")
+    assert not any("-ResetServerAddresses" in " ".join(c) or "8.8.8.8" in " ".join(c) for c in commands)
+    state["fail_flush"] = False
+    mgr.rollback_dns_config()
+
+    state["query_json"] = json.dumps([
+        {"interface_index": 7, "alias": "Wi-Fi", "mode": "dhcp", "servers": ["192.168.1.1"]},
+        {"interface_index": 12, "alias": "Ethernet", "mode": "static", "servers": ["8.8.8.8", "1.1.1.1"]},
+    ])
+    state["fail_idx_12_set"] = True
+    state["fail_idx_12_rollback"] = True
+    with pytest.raises(RuntimeError):
+        mgr.apply_local_dns("127.0.0.1")
+    assert backup_path.exists()
+
+
+def test_session0_wts_idle_lock_states_and_disconnect_locker():
+    class _FakeSession0:
+        current_session_id = 0
+
+        def __init__(self, cur_time, last_input, state, flags, fallback_locked=False):
+            self._times = (cur_time, last_input)
+            self._ex = (state, flags)
+            self._fallback_locked = fallback_locked
+
+        def get_wts_input_times(self):
+            return self._times
+
+        def get_active_console_session_id(self):
+            return 1
+
+        def get_wts_session_ex(self):
+            return self._ex
+
+        def open_input_desktop_locked(self):
+            return self._fallback_locked
+
+    mon_idle = WindowsSessionMonitor(session_backend=_FakeSession0(100_000_000, 75_000_000, 0, 1))
+    assert mon_idle.get_idle_seconds() == pytest.approx(2.5)
+    assert mon_idle.is_session_locked() is False
+
+    mon_zero = WindowsSessionMonitor(session_backend=_FakeSession0(100_000_000, 0, 4, 1))
+    assert mon_zero.get_idle_seconds() == 0.0
+    assert mon_zero.is_session_locked() is True
+
+    assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, 0)).is_session_locked() is True
+    assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, -1, fallback_locked=True)).is_session_locked() is True
+    assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, -1, fallback_locked=False)).is_session_locked() is False
+
+    disconnected: list[int] = []
+
+    class _FakeLocker0:
+        current_session_id = 0
+
+        def disconnect_session(self, sid: int) -> bool:
+            disconnected.append(sid)
+            return True
+
+        def lock_workstation(self) -> bool:
+            raise AssertionError("Không được gọi LockWorkStation từ Session 0")
+
+    WindowsWorkstationLocker(locker_backend=_FakeLocker0(), session_monitor=mon_idle).lock_workstation()
+    assert disconnected == [1]
