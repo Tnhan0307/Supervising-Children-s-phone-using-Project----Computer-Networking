@@ -1,16 +1,946 @@
-"""N2. Chỉ module này được import pywin32/psutil sau khi hiện thực adapter.
+import asyncio
+import ipaddress
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import threading
 
-Import hiện tại không khóa máy, kết thúc tiến trình, đổi DNS/ACL hay cài service.
-"""
+from agent.config import (
+    DnsAdapterManager, PipePeerAuthenticator, PipePeerIdentity,
+    ProcessInspector, ProcessSnapshot, SecretProtector, SessionMonitor, WorkstationLocker,
+)
+from agent.ipc import MAX_FRAME_BYTES, NamedPipeServer
+
+def _validate_sid(sid: str) -> str:
+    cleaned = sid.strip() if isinstance(sid, str) else ""
+    if not cleaned.startswith("S-1-") or any(ch.isspace() for ch in cleaned):
+        raise ValueError("SID Windows không hợp lệ")
+    return cleaned
+
+def _apply_real_protected_dacl(target: Path, entries: tuple[tuple[str, str], ...], inherit: bool) -> None:
+    import ntsecuritycon
+    import win32security
+
+    dacl = win32security.ACL()
+    flags = (win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE) if inherit else 0
+    for sid_str, access_kind in entries:
+        sid = win32security.ConvertStringSidToSid(sid_str)
+        if access_kind == "full":
+            mask = ntsecuritycon.FILE_ALL_ACCESS
+        elif access_kind == "read":
+            mask = ntsecuritycon.FILE_GENERIC_READ
+        else:
+            mask = ntsecuritycon.FILE_GENERIC_READ | ntsecuritycon.FILE_GENERIC_WRITE
+        dacl.AddAccessAllowedAceEx(win32security.ACL_REVISION, flags, mask, sid)
+    win32security.SetNamedSecurityInfo(
+        str(target),
+        win32security.SE_FILE_OBJECT,
+        win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+        None, None, dacl, None,
+    )
+
+def _read_real_thread_identity() -> tuple[str, int, bool]:
+    import win32api
+    import win32security
+
+    token = win32security.OpenThreadToken(win32api.GetCurrentThread(), win32security.TOKEN_QUERY, True)
+    try:
+        user_sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+        sid_str = win32security.ConvertSidToStringSid(user_sid)
+        session_id = int(win32security.GetTokenInformation(token, win32security.TokenSessionId))
+        groups = win32security.GetTokenInformation(token, win32security.TokenGroups)
+        is_admin = any(
+            win32security.ConvertSidToStringSid(g_sid) == "S-1-5-32-544" and bool(attrs & 0x00000004)
+            for g_sid, attrs in groups
+        )
+        return sid_str, session_id, is_admin
+    finally:
+        win32api.CloseHandle(token)
+
+def _elapsed_ms_32bit(current_tick: int, last_input_tick: int) -> int:
+    return (int(current_tick) - int(last_input_tick)) & 0xFFFFFFFF
+
+def _validate_ipv4(raw: str) -> str:
+    return str(ipaddress.IPv4Address(raw.strip()))
+
+def _pipe_client_access_mask(generic_read: int, generic_write: int) -> int:
+    return (generic_read | generic_write) & ~0x0004
+
+def _get_current_process_session_id() -> int | None:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32
+    k32.GetCurrentProcessId.argtypes = []
+    k32.GetCurrentProcessId.restype = wintypes.DWORD
+    k32.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k32.ProcessIdToSessionId.restype = wintypes.BOOL
+    sid = wintypes.DWORD(0)
+    if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(sid)):
+        return None
+    return int(sid.value)
+
+def _parse_wts_lock_state(session_state: int, session_flags: int) -> bool | None:
+    if session_state == 4 or session_flags == 0:
+        return True
+    if session_flags == 1:
+        return False
+    return None
+
+class WindowsDPAPIProtector(SecretProtector):
+    def __init__(self, description: str = "OpenGuardKids", entropy: bytes | None = None,
+                 local_machine: bool = False, dpapi_backend=None) -> None:
+        self.description = description
+        self.entropy = entropy
+        self.local_machine = bool(local_machine)
+        self._backend = dpapi_backend
+
+    def protect(self, plaintext: bytes) -> bytes:
+        if not isinstance(plaintext, (bytes, bytearray)):
+            raise ValueError("plaintext phải là bytes")
+        data = bytes(plaintext)
+        flags = 0x01 | (0x04 if self.local_machine else 0)
+        if self._backend is not None:
+            return bytes(self._backend.protect(data, self.description, self.entropy, flags))
+        import win32crypt
+        return bytes(win32crypt.CryptProtectData(data, self.description, self.entropy, None, None, flags))
+
+    def unprotect(self, ciphertext: bytes) -> bytes:
+        if not isinstance(ciphertext, (bytes, bytearray)) or not ciphertext:
+            raise ValueError("ciphertext phải là bytes không rỗng")
+        blob = bytes(ciphertext)
+        if self._backend is not None:
+            return bytes(self._backend.unprotect(blob, self.entropy, 0x01))
+        import win32crypt
+        _, raw = win32crypt.CryptUnprotectData(blob, self.entropy, None, None, 0x01)
+        return bytes(raw)
+
+class WindowsAclManager:
+    def __init__(self, security_backend=None) -> None:
+        self._backend = security_backend
+
+    def ensure_programdata_acl(self, data_dir: Path) -> None:
+        target = Path(data_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        entries = (("S-1-5-18", "full"), ("S-1-5-32-544", "full"))
+        if self._backend is not None:
+            self._backend.apply_protected_dacl(target, entries, inherit=True)
+            return
+        _apply_real_protected_dacl(target, entries, inherit=True)
+
+    def allow_public_file_read(self, file_path: Path) -> None:
+        target = Path(file_path)
+        entries = (("S-1-5-18", "full"), ("S-1-5-32-544", "full"), ("S-1-5-32-545", "read"))
+        if self._backend is not None:
+            self._backend.apply_protected_dacl(target, entries, inherit=False)
+            return
+        _apply_real_protected_dacl(target, entries, inherit=False)
+
+class WindowsPipeSecurity(PipePeerAuthenticator):
+    def __init__(self, security_backend=None) -> None:
+        self._backend = security_backend
+
+    def create_pipe_security_attributes(self, child_sid: str) -> object:
+        clean_sid = _validate_sid(child_sid)
+        allowed = tuple(dict.fromkeys(("S-1-5-18", "S-1-5-32-544", clean_sid)))
+        if self._backend is not None:
+            return self._backend.build_pipe_security_attributes(clean_sid, allowed, 0x00000008)
+        import ntsecuritycon
+        import win32security
+
+        sa = win32security.SECURITY_ATTRIBUTES()
+        sd = win32security.SECURITY_DESCRIPTOR()
+        dacl = win32security.ACL()
+        for sid_str in allowed:
+            sid = win32security.ConvertStringSidToSid(sid_str)
+            mask = (
+                ntsecuritycon.FILE_ALL_ACCESS
+                if sid_str in {"S-1-5-18", "S-1-5-32-544"}
+                else _pipe_client_access_mask(ntsecuritycon.FILE_GENERIC_READ, ntsecuritycon.FILE_GENERIC_WRITE)
+            )
+            dacl.AddAccessAllowedAce(win32security.ACL_REVISION, mask, sid)
+        sd.SetSecurityDescriptorDacl(1, dacl, 0)
+        sa.SECURITY_DESCRIPTOR = sd
+        return sa
+
+    def authenticate_peer(self, pipe_handle: object) -> PipePeerIdentity:
+        if pipe_handle is None:
+            raise ValueError("pipe_handle không được rỗng")
+        if self._backend is not None:
+            self._backend.impersonate_named_pipe_client(pipe_handle)
+            try:
+                sid, session_id, is_admin = self._backend.read_thread_token_identity()
+                return PipePeerIdentity(sid=sid, session_id=int(session_id), is_admin=bool(is_admin))
+            finally:
+                self._backend.revert_to_self()
+
+        import win32pipe
+        import win32security
+
+        win32pipe.ImpersonateNamedPipeClient(pipe_handle)
+        try:
+            sid, session_id, is_admin = _read_real_thread_identity()
+            return PipePeerIdentity(sid=sid, session_id=session_id, is_admin=is_admin)
+        finally:
+            win32security.RevertToSelf()
+
+class WindowsProcessInspector(ProcessInspector):
+    def __init__(self, inspector_backend=None, terminate_timeout_sec: float = 2.0) -> None:
+        if isinstance(terminate_timeout_sec, bool) or terminate_timeout_sec <= 0:
+            raise ValueError("terminate_timeout_sec phải lớn hơn 0")
+        self._backend = inspector_backend
+        self.terminate_timeout_sec = float(terminate_timeout_sec)
+
+    def get_foreground_process(self) -> ProcessSnapshot | None:
+        if self._backend is not None:
+            return self._backend.get_foreground_process()
+        import psutil
+        import win32gui
+        import win32process
+
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return None
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid or pid <= 0:
+            return None
+        try:
+            proc = psutil.Process(pid)
+            name = proc.name()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            return None
+        try:
+            exe_raw = proc.exe()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            exe_raw = None
+        return ProcessSnapshot(
+            pid=int(pid),
+            process_name=name,
+            executable_path=Path(exe_raw) if exe_raw else None,
+        )
+
+    def list_running_processes(self) -> list[ProcessSnapshot]:
+        if self._backend is not None:
+            return list(self._backend.list_running_processes())
+        import psutil
+
+        result: list[ProcessSnapshot] = []
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                info = proc.info
+                pid = info.get("pid")
+                name = info.get("name")
+                if not pid or pid <= 0 or not name:
+                    continue
+                exe_raw = info.get("exe")
+                result.append(ProcessSnapshot(
+                    pid=int(pid),
+                    process_name=str(name),
+                    executable_path=Path(exe_raw) if exe_raw else None,
+                ))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                continue
+        return result
+
+    def terminate_process(self, pid: int) -> None:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("pid phải là số nguyên > 0")
+        if self._backend is not None:
+            self._backend.terminate_process(pid)
+            return
+        import psutil
+
+        try:
+            proc = psutil.Process(pid)
+            proc.terminate()
+            try:
+                proc.wait(timeout=self.terminate_timeout_sec)
+            except psutil.TimeoutExpired:
+                proc.kill()
+        except psutil.NoSuchProcess:
+            return
+        except psutil.AccessDenied as exc:
+            raise PermissionError(str(exc)) from exc
+
+class WindowsSessionMonitor(SessionMonitor):
+    def __init__(self, session_backend=None) -> None:
+        self._backend = session_backend
+
+    def get_idle_seconds(self) -> float:
+        if self._backend is not None:
+            if getattr(self._backend, "current_session_id", None) == 0 and hasattr(self._backend, "get_wts_input_times"):
+                cur_time, last_input = self._backend.get_wts_input_times()
+                if last_input <= 0 or cur_time < last_input:
+                    return 0.0
+                return (cur_time - last_input) / 10_000_000.0
+            if hasattr(self._backend, "get_last_input_ticks"):
+                cur_tick, last_tick = self._backend.get_last_input_ticks()
+                return _elapsed_ms_32bit(cur_tick, last_tick) / 1000.0
+            return max(0.0, float(self._backend.get_idle_seconds()))
+
+        import ctypes
+        from ctypes import wintypes
+
+        if _get_current_process_session_id() == 0:
+            session_id = self.get_active_console_session_id()
+            if session_id is None:
+                return 0.0
+
+            class _WTSInfoW(ctypes.Structure):
+                _fields_ = [
+                    ("State", ctypes.c_int),
+                    ("SessionId", wintypes.DWORD),
+                    ("IncomingBytes", wintypes.DWORD),
+                    ("OutgoingBytes", wintypes.DWORD),
+                    ("IncomingFrames", wintypes.DWORD),
+                    ("OutgoingFrames", wintypes.DWORD),
+                    ("IncomingCompressedBytes", wintypes.DWORD),
+                    ("OutgoingCompressedBytes", wintypes.DWORD),
+                    ("WinStationName", wintypes.WCHAR * 32),
+                    ("Domain", wintypes.WCHAR * 17),
+                    ("UserName", wintypes.WCHAR * 21),
+                    ("ConnectTime", ctypes.c_int64),
+                    ("DisconnectTime", ctypes.c_int64),
+                    ("LastInputTime", ctypes.c_int64),
+                    ("LogonTime", ctypes.c_int64),
+                    ("CurrentTime", ctypes.c_int64),
+                ]
+
+            wts = ctypes.windll.wtsapi32
+            wts.WTSQuerySessionInformationW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+            ]
+            wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+            wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+            wts.WTSFreeMemory.restype = None
+
+            buf = ctypes.c_void_p()
+            size = wintypes.DWORD(0)
+            if not wts.WTSQuerySessionInformationW(None, session_id, 24, ctypes.byref(buf), ctypes.byref(size)):
+                return 0.0
+            try:
+                if not buf.value or size.value < ctypes.sizeof(_WTSInfoW):
+                    return 0.0
+                info = _WTSInfoW.from_address(buf.value)
+                if info.LastInputTime <= 0 or info.CurrentTime < info.LastInputTime:
+                    return 0.0
+                return (info.CurrentTime - info.LastInputTime) / 10_000_000.0
+            finally:
+                if buf.value:
+                    wts.WTSFreeMemory(buf)
+
+        class _LastInputInfo(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        user32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LastInputInfo)]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        k32.GetTickCount.argtypes = []
+        k32.GetTickCount.restype = wintypes.DWORD
+
+        lii = _LastInputInfo()
+        lii.cbSize = ctypes.sizeof(_LastInputInfo)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        now_tick = k32.GetTickCount()
+        return _elapsed_ms_32bit(now_tick, lii.dwTime) / 1000.0
+
+    def get_active_console_session_id(self) -> int | None:
+        if self._backend is not None:
+            sid = self._backend.get_active_console_session_id()
+            if sid is None or int(sid) == 0xFFFFFFFF:
+                return None
+            return int(sid)
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.WTSGetActiveConsoleSessionId.argtypes = []
+        k32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+        sid = int(k32.WTSGetActiveConsoleSessionId())
+        return None if sid == 0xFFFFFFFF else sid
+
+    def is_session_locked(self) -> bool:
+        if self._backend is not None:
+            if hasattr(self._backend, "get_wts_session_ex"):
+                state, flags = self._backend.get_wts_session_ex()
+                parsed = _parse_wts_lock_state(state, flags)
+                if parsed is not None:
+                    return parsed
+                if hasattr(self._backend, "open_input_desktop_locked"):
+                    return bool(self._backend.open_input_desktop_locked())
+            return bool(self._backend.is_session_locked())
+        import ctypes
+        from ctypes import wintypes
+
+        session_id = self.get_active_console_session_id()
+        if session_id is None:
+            return True
+
+        class _WTSInfoExLevel1W(ctypes.Structure):
+            _fields_ = [
+                ("SessionId", wintypes.ULONG),
+                ("SessionState", ctypes.c_int),
+                ("SessionFlags", ctypes.c_long),
+                ("WinStationName", wintypes.WCHAR * 33),
+                ("UserName", wintypes.WCHAR * 21),
+                ("DomainName", wintypes.WCHAR * 18),
+                ("LogonTime", ctypes.c_int64),
+                ("ConnectTime", ctypes.c_int64),
+                ("DisconnectTime", ctypes.c_int64),
+                ("LastInputTime", ctypes.c_int64),
+                ("CurrentTime", ctypes.c_int64),
+            ]
+
+        class _WTSInfoExW(ctypes.Structure):
+            _fields_ = [("Level", wintypes.DWORD), ("Data", _WTSInfoExLevel1W)]
+
+        wts = ctypes.windll.wtsapi32
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        wts.WTSFreeMemory.restype = None
+
+        buf = ctypes.c_void_p()
+        size = wintypes.DWORD(0)
+        if wts.WTSQuerySessionInformationW(None, session_id, 25, ctypes.byref(buf), ctypes.byref(size)):
+            try:
+                if buf.value and size.value >= ctypes.sizeof(_WTSInfoExW):
+                    info_ex = _WTSInfoExW.from_address(buf.value)
+                    if info_ex.Level == 1:
+                        parsed = _parse_wts_lock_state(info_ex.Data.SessionState, info_ex.Data.SessionFlags)
+                        if parsed is not None:
+                            return parsed
+            finally:
+                if buf.value:
+                    wts.WTSFreeMemory(buf)
+
+        user32 = ctypes.windll.user32
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user32.CloseDesktop.restype = wintypes.BOOL
+        hdesk = user32.OpenInputDesktop(0, False, 0x0100)
+        if not hdesk:
+            return True
+        user32.CloseDesktop(hdesk)
+        return False
+
+class WindowsWorkstationLocker(WorkstationLocker):
+    def __init__(self, locker_backend=None, session_monitor: SessionMonitor | None = None) -> None:
+        self._backend = locker_backend
+        self._session_monitor = session_monitor or WindowsSessionMonitor()
+
+    def lock_workstation(self) -> None:
+        if self._backend is not None:
+            if getattr(self._backend, "current_session_id", None) == 0 and hasattr(self._backend, "disconnect_session"):
+                active_sid = self._session_monitor.get_active_console_session_id()
+                if active_sid is None:
+                    return
+                ok = self._backend.disconnect_session(active_sid)
+                if ok is False:
+                    raise OSError("WTSDisconnectSession thất bại")
+                return
+            ok = self._backend.lock_workstation()
+            if ok is False:
+                raise OSError("LockWorkStation thất bại")
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        if _get_current_process_session_id() == 0:
+            active_sid = self._session_monitor.get_active_console_session_id()
+            if active_sid is None:
+                return
+            wts = ctypes.windll.wtsapi32
+            wts.WTSDisconnectSession.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL]
+            wts.WTSDisconnectSession.restype = wintypes.BOOL
+            if not wts.WTSDisconnectSession(None, active_sid, False):
+                raise OSError("WTSDisconnectSession thất bại")
+            return
+
+        user32 = ctypes.windll.user32
+        user32.LockWorkStation.argtypes = []
+        user32.LockWorkStation.restype = wintypes.BOOL
+        if not user32.LockWorkStation():
+            raise OSError("LockWorkStation thất bại")
+
+class WindowsDnsConfigManager(DnsAdapterManager):
+    def __init__(self, snapshot_path: Path, command_runner=None) -> None:
+        self.snapshot_path = Path(snapshot_path)
+        self._runner = command_runner
+
+    def _run_cmd(self, args: list[str]) -> str:
+        if self._runner is not None:
+            return str(self._runner(args) or "")
+        completed = subprocess.run(args, capture_output=True, text=True, check=True, timeout=15)
+        return completed.stdout
+
+    def _ps(self, script: str) -> str:
+        return self._run_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
+
+    def _query_active_adapters(self) -> list[dict]:
+        script = (
+            "$res = @(); "
+            "foreach ($a in Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }) { "
+            "$reg = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\' + $a.InterfaceGuid; "
+            "$ns = (Get-ItemProperty -Path $reg -Name NameServer -ErrorAction SilentlyContinue).NameServer; "
+            "$mode = if ([string]::IsNullOrWhiteSpace($ns)) { 'dhcp' } else { 'static' }; "
+            "$svrs = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses); "
+            "$res += [pscustomobject]@{ interface_index = [int]$a.ifIndex; alias = [string]$a.Name; "
+            "mode = $mode; servers = $svrs } }; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        raw = self._ps(script).strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else [parsed]
+        adapters: list[dict] = []
+        for item in items:
+            idx = int(item["interface_index"])
+            mode = str(item.get("mode", "dhcp")).lower()
+            if mode not in {"dhcp", "static"}:
+                mode = "dhcp"
+            raw_svrs = item.get("servers") or []
+            if isinstance(raw_svrs, str):
+                raw_svrs = [raw_svrs]
+            servers = [_validate_ipv4(s) for s in raw_svrs if s]
+            if mode == "static" and (not servers or all(ipaddress.IPv4Address(s).is_loopback for s in servers)):
+                mode = "dhcp"
+                servers = []
+            adapters.append({
+                "interface_index": idx,
+                "alias": str(item.get("alias", "")),
+                "mode": mode,
+                "servers": servers,
+            })
+        return adapters
+
+    def _load_snapshot(self) -> list[dict] | None:
+        if not self.snapshot_path.exists():
+            return None
+        try:
+            data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        adapters = data.get("adapters") if isinstance(data, dict) else None
+        if not isinstance(adapters, list) or not adapters:
+            return None
+        return adapters
+
+    def snapshot_dns_config(self) -> None:
+        if self._load_snapshot() is not None:
+            return
+        adapters = self._query_active_adapters()
+        if not adapters:
+            return
+        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"schema_version": "1.0", "adapters": adapters}, indent=2)
+        tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
+        tmp_path.write_text(payload + "\n", encoding="utf-8")
+        os.replace(tmp_path, self.snapshot_path)
+
+    def apply_local_dns(self, host: str = "127.0.0.1") -> None:
+        target_ip = _validate_ipv4(host)
+        if self._load_snapshot() is None:
+            self.snapshot_dns_config()
+        adapters = self._load_snapshot() or []
+        try:
+            for ad in adapters:
+                idx = int(ad["interface_index"])
+                self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{target_ip}')")
+        except Exception:
+            self.rollback_dns_config()
+            raise
+        try:
+            self._run_cmd(["ipconfig", "/flushdns"])
+        except Exception:
+            pass
+
+    def rollback_dns_config(self) -> None:
+        adapters = self._load_snapshot()
+        if adapters is None:
+            return
+        errors: list[Exception] = []
+        for ad in adapters:
+            try:
+                idx = int(ad["interface_index"])
+                guard = f"if (Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue)"
+                if ad.get("mode") == "static" and ad.get("servers"):
+                    ips = ",".join(f"'{_validate_ipv4(s)}'" for s in ad["servers"])
+                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ({ips}) }}")
+                else:
+                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses }}")
+            except Exception as exc:
+                errors.append(exc)
+        try:
+            self._run_cmd(["ipconfig", "/flushdns"])
+        except Exception:
+            pass
+        if errors:
+            raise errors[0]
+        try:
+            self.snapshot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+def resolve_session_user_sid(session_id: int) -> str:
+    try:
+        import win32api
+        import win32security
+        import win32ts
+
+        token = win32ts.WTSQueryUserToken(session_id)
+        try:
+            user_sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+            return win32security.ConvertSidToStringSid(user_sid)
+        finally:
+            win32api.CloseHandle(token)
+    except Exception:
+        return "S-1-5-32-545"
+
+def _cancel_pipe_io(pipe_handle: object) -> None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k32.CancelIoEx.restype = wintypes.BOOL
+        raw_handle = int(getattr(pipe_handle, "handle", pipe_handle))
+        k32.CancelIoEx(raw_handle, None)
+    except Exception:
+        pass
+
+class WindowsPipeSession:
+    """Phiên đọc/ghi khung Named Pipe 4-byte LE, chặn vượt trần 64 KiB trước khi đọc payload."""
+    def __init__(self, pipe_handle: object, max_frame_bytes: int = MAX_FRAME_BYTES, pipe_backend=None) -> None:
+        if isinstance(max_frame_bytes, bool) or max_frame_bytes < 1:
+            raise ValueError("max_frame_bytes phải >= 1")
+        self.pipe_handle = pipe_handle
+        self.max_frame_bytes = int(max_frame_bytes)
+        self._backend = pipe_backend
+        self._closed = False
+
+    def _read_chunk(self, size: int) -> bytes:
+        if self._backend is not None:
+            return bytes(self._backend.read(self.pipe_handle, size))
+        import win32file
+
+        try:
+            _, data = win32file.ReadFile(self.pipe_handle, size)
+            return bytes(data)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) in {109, 232, 233, 995}:
+                raise BrokenPipeError("Named Pipe đã đóng") from exc
+            raise
+
+    def _read_exact(self, size: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = self._read_chunk(size - len(buf))
+            if not chunk:
+                raise EOFError("Named Pipe đã đóng giữa chừng")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_frame_sync(self) -> bytes:
+        header = self._read_exact(4)
+        length = struct.unpack("<I", header)[0]
+        if not 1 <= length <= self.max_frame_bytes:
+            raise ValueError(f"Độ dài frame Named Pipe không hợp lệ: {length}")
+        payload = self._read_exact(length)
+        return header + payload
+
+    def _write_frame_sync(self, raw: bytes) -> None:
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) > 4 + self.max_frame_bytes:
+            raise ValueError("Frame phản hồi vượt quá giới hạn 64 KiB")
+        data = bytes(raw)
+        if self._backend is not None:
+            self._backend.write(self.pipe_handle, data)
+            return
+        import win32file
+
+        try:
+            sent = 0
+            while sent < len(data):
+                _, written = win32file.WriteFile(self.pipe_handle, data if sent == 0 else data[sent:])
+                if written <= 0:
+                    raise BrokenPipeError("Named Pipe đã đóng")
+                sent += int(written)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) in {109, 232, 233, 995}:
+                raise BrokenPipeError("Named Pipe đã đóng") from exc
+            raise
+
+    async def read_frame(self) -> bytes:
+        return await asyncio.to_thread(self._read_frame_sync)
+
+    async def write_frame(self, raw: bytes) -> None:
+        await asyncio.to_thread(self._write_frame_sync, raw)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._backend is not None:
+            cancel_fn = getattr(self._backend, "cancel_io", None)
+            if cancel_fn is not None:
+                cancel_fn(self.pipe_handle)
+            self._backend.close(self.pipe_handle)
+            return
+        import win32file
+        import win32pipe
+
+        _cancel_pipe_io(self.pipe_handle)
+        try:
+            win32pipe.DisconnectNamedPipe(self.pipe_handle)
+        except Exception:
+            pass
+        try:
+            win32file.CloseHandle(self.pipe_handle)
+        except Exception:
+            pass
 
 
-def install_service() -> None:
-    raise NotImplementedError("N2: cài dịch vụ trong Windows lab đã được đồng ý")
+class WindowsNamedPipeListener:
+    """Lắng nghe Named Pipe cục bộ (chặn mạng LAN) và giao phiên cho NamedPipeServer."""
+    def __init__(self, pipe_name: str, ipc_server: NamedPipeServer,
+                 pipe_security: WindowsPipeSecurity | None = None, child_sid: str = "S-1-5-32-545",
+                 max_instances: int = 16, listener_backend=None) -> None:
+        if isinstance(max_instances, bool) or max_instances < 1:
+            raise ValueError("max_instances phải >= 1")
+        self.pipe_name = pipe_name
+        self.ipc_server = ipc_server
+        self.pipe_security = pipe_security or WindowsPipeSecurity()
+        self.child_sid = _validate_sid(child_sid)
+        self.max_instances = int(max_instances)
+        self._backend = listener_backend
+        self._stopped = False
+        self._first_instance = True
+        self._accept_lock = threading.Lock()
+        self._pending_accept_handle: object | None = None
+        self._accept_task: asyncio.Task | None = None
+        self._client_tasks: set[asyncio.Task] = set()
+        self._sessions: set[WindowsPipeSession] = set()
+
+    def _accept_once_sync(self) -> WindowsPipeSession | None:
+        is_first = self._first_instance
+        if self._backend is not None:
+            self._first_instance = False
+            return self._backend.accept_once(self.pipe_name, self.child_sid, 0x00000008, self.max_instances, is_first)
+        import win32file
+        import win32pipe
+
+        sa = self.pipe_security.create_pipe_security_attributes(self.child_sid)
+        open_mode = win32pipe.PIPE_ACCESS_DUPLEX | (0x00080000 if is_first else 0)
+        pipe_mode = win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT | 0x00000008
+        buf_size = MAX_FRAME_BYTES + 4
+        handle = win32pipe.CreateNamedPipe(
+            self.pipe_name, open_mode, pipe_mode,
+            self.max_instances, buf_size, buf_size, 0, sa,
+        )
+        self._first_instance = False
+        with self._accept_lock:
+            if self._stopped:
+                try:
+                    win32file.CloseHandle(handle)
+                except Exception:
+                    pass
+                return None
+            self._pending_accept_handle = handle
+        try:
+            win32pipe.ConnectNamedPipe(handle, None)
+        except Exception as exc:
+            with self._accept_lock:
+                self._pending_accept_handle = None
+            winerr = getattr(exc, "winerror", None)
+            if winerr != 535:
+                try:
+                    win32file.CloseHandle(handle)
+                except Exception:
+                    pass
+                if self._stopped or winerr == 995:
+                    return None
+                raise
+        else:
+            with self._accept_lock:
+                self._pending_accept_handle = None
+        return WindowsPipeSession(handle)
+
+    async def _handle_session(self, session: WindowsPipeSession) -> None:
+        self._sessions.add(session)
+        try:
+            await self.ipc_server.serve_authenticated_session(session)
+        except Exception:
+            pass
+        finally:
+            self._sessions.discard(session)
+            session.close()
+
+    async def _accept_loop(self) -> None:
+        while not self._stopped:
+            try:
+                session = await asyncio.to_thread(self._accept_once_sync)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if self._stopped:
+                    return
+                await asyncio.sleep(0.05)
+                continue
+            if session is None or self._stopped:
+                if session is not None:
+                    session.close()
+                return
+            task = asyncio.create_task(self._handle_session(session))
+            self._client_tasks.add(task)
+            task.add_done_callback(self._client_tasks.discard)
+
+    def _wake_accept_loop(self) -> None:
+        if self._backend is not None:
+            wake = getattr(self._backend, "close", None)
+            if wake is not None:
+                wake()
+            return
+        with self._accept_lock:
+            pending = self._pending_accept_handle
+            if pending is not None:
+                _cancel_pipe_io(pending)
+        import win32file
+
+        try:
+            handle = win32file.CreateFile(
+                self.pipe_name, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0, None, win32file.OPEN_EXISTING, 0, None,
+            )
+            win32file.CloseHandle(handle)
+        except Exception:
+            pass
+
+    async def start(self) -> None:
+        if self._accept_task is not None and not self._accept_task.done():
+            return
+        with self._accept_lock:
+            self._stopped = False
+            self._first_instance = True
+        self._accept_task = asyncio.create_task(self._accept_loop())
+
+    async def stop(self) -> None:
+        with self._accept_lock:
+            self._stopped = True
+        self._wake_accept_loop()
+        for session in list(self._sessions):
+            session.close()
+        tasks = [t for t in ([self._accept_task] if self._accept_task else []) if not t.done()]
+        tasks.extend(t for t in list(self._client_tasks) if not t.done())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._accept_task = None
 
 
-def start_service() -> None:
-    raise NotImplementedError("N2: SCM lifecycle, tray presence và DNS rollback")
+class WindowsScmBackend:
+    def install_service(self, service_class: str, name: str, display_name: str, description: str) -> None:
+        import win32service
+        import win32serviceutil
+
+        win32serviceutil.InstallService(
+            service_class, name, display_name,
+            startType=win32service.SERVICE_AUTO_START, description=description,
+        )
+
+    def start_service(self, name: str) -> None:
+        import win32serviceutil
+        win32serviceutil.StartService(name)
+
+    def stop_service(self, name: str, wait_sec: int = 15) -> None:
+        import win32service
+        import win32serviceutil
+
+        win32serviceutil.StopService(name)
+        win32serviceutil.WaitForServiceStatus(name, win32service.SERVICE_STOPPED, waitSecs=wait_sec)
+
+    def remove_service(self, name: str) -> None:
+        import win32serviceutil
+        win32serviceutil.RemoveService(name)
+
+def install_service(config=None, acl_manager=None, scm_backend=None, runner=None) -> None:
+    from agent.service import install_service as _install
+    _install(config=config, acl_manager=acl_manager, scm_backend=scm_backend, runner=runner)
 
 
-def uninstall_service() -> None:
-    raise NotImplementedError("N2: xác thực phụ huynh, revoke và cleanup")
+def start_service(service_name: str = "OpenGuardKidsAgent", scm_backend=None) -> None:
+    from agent.service import start_service as _start
+    _start(service_name=service_name, scm_backend=scm_backend)
+
+
+def uninstall_service(config=None, dns_manager=None, scm_backend=None) -> None:
+    from agent.service import uninstall_service as _uninstall
+    _uninstall(config=config, dns_manager=dns_manager, scm_backend=scm_backend)
+
+
+_WIN32_SERVICE_CLASS = None
+
+def __getattr__(name: str):
+    global _WIN32_SERVICE_CLASS
+    if name != "Win32OpenGuardKidsService":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if _WIN32_SERVICE_CLASS is not None:
+        return _WIN32_SERVICE_CLASS
+    import win32service
+    import win32serviceutil
+    from agent.service import OpenGuardKidsService, SERVICE_DISPLAY_NAME, SERVICE_NAME
+
+    class _Win32Backend:
+        def __init__(self, framework) -> None:
+            self._fw = framework
+
+        def report_status(self, state: str, exit_code: int = 0) -> None:
+            if state == "STOPPED" and exit_code == 0:
+                return
+            if state == "STOPPED" and exit_code != 0:
+                self._fw.ReportServiceStatus(win32service.SERVICE_STOPPED, win32ExitCode=int(exit_code))
+                return
+            status_map = {
+                "RUNNING": win32service.SERVICE_RUNNING,
+                "STOP_PENDING": win32service.SERVICE_STOP_PENDING,
+            }
+            self._fw.ReportServiceStatus(status_map[state])
+
+    class Win32OpenGuardKidsService(win32serviceutil.ServiceFramework):
+        _svc_name_ = SERVICE_NAME
+        _svc_display_name_ = SERVICE_DISPLAY_NAME
+        _svc_description_ = "OpenGuard Kids transparent supervision agent (LocalSystem)"
+
+        def __init__(self, args) -> None:
+            super().__init__(args)
+            self._delegate = OpenGuardKidsService(service_backend=_Win32Backend(self))
+
+        def SvcDoRun(self) -> None:
+            self._delegate.SvcDoRun()
+
+        def SvcStop(self) -> None:
+            self._delegate.SvcStop()
+
+        def SvcShutdown(self) -> None:
+            self._delegate.SvcShutdown()
+
+    _WIN32_SERVICE_CLASS = Win32OpenGuardKidsService
+    return _WIN32_SERVICE_CLASS
+
+
+if __name__ == "__main__":
+    from agent.service import main
+    raise SystemExit(main(sys.argv[1:]))

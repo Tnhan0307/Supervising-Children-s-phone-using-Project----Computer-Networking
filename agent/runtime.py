@@ -464,11 +464,13 @@ class AgentRuntime:
             return
         self._last_ui_seen_mono = float(self.clock.monotonic_sec())
         if self.agent_state == "starting":
-            self._enforcement_active = True
-            self.agent_state = "locked" if self._manual_locked else "ready"
-            if self.policy is not None:
+            now_utc = self.time_tracker.estimated_utc()
+            expired = self.policy is not None and self.quota_tracker.is_expired_offline(now_utc, self.policy)
+            self._enforcement_active = not expired
+            self.agent_state = "locked" if (self._manual_locked and not expired) else "ready"
+            if self.policy is not None and not expired:
                 self._notify_policy(self.policy)
-            if self._manual_locked:
+            if self._manual_locked and not expired:
                 self._lock_os_if_needed()
 
     def stop_when_ui_unavailable(self) -> None:
@@ -700,10 +702,11 @@ class AgentRuntime:
         return {"agent_state": self.agent_state, "enforced": self._enforcement_active, "quota": q_state, "events_count": len(events)}
 
     def get_tray_status(self) -> TrayStatus:
-        if self.policy is not None:
+        policy = self.policy
+        if policy is not None:
             remaining = self.quota_tracker.compute_remaining(
                 self.time_tracker.estimated_utc(),
-                self.policy,
+                policy,
                 extra_allowance_sec=self._current_allowance_sec(),
             )
         else:
@@ -711,7 +714,7 @@ class AgentRuntime:
         return TrayStatus(
             remaining_sec=remaining,
             agent_state=self.agent_state,
-            policy_id=self.policy.policy_id if self.policy is not None else None,
+            policy_id=policy.policy_id if policy is not None else None,
             reason=self._last_reason,
             set_by=self._last_set_by,
         )
