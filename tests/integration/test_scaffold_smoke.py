@@ -23,8 +23,8 @@ def test_schemas_fake_transport_and_service_wiring_without_os_actions():
     assert asyncio.run(transport.fetch_policy(ID)) == policy
     assert asyncio.run(transport.send_events(ID, batch)) == receipt
     assert transport.sent_batches == [(ID, batch)]
-    with pytest.raises(NotImplementedError, match="N2"):
-        runtime.apply_policy(policy.payload)
+    runtime.apply_policy(policy.payload)
+    assert runtime.policy == policy.payload
 
 
 def test_app_factory_health_docs_and_imports_have_no_os_activation():
