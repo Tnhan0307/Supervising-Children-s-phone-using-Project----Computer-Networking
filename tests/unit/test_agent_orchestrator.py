@@ -3,6 +3,8 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
+import threading
+import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from agent.config import DnsAdapterManager, WorkstationLocker
 from agent.crypto import PolicyKeyRing, PolicyVerifier
 from agent.ipc import NamedPipeServer
-from agent.offline import LocalStateStore
+from agent.offline import LocalStateStore, StaleGenerationError
 from agent.orchestrator import AgentOrchestrator, DnsProxyController
 from agent.runtime import AgentRuntime
 from agent.transport import DeviceRevokedError, TransportError
@@ -403,3 +405,351 @@ def test_ui_loss_fail_open_7d_and_device_revoked_always_stop_dns_and_rollback(tm
     assert orch3.ws_client.stopped is True
     assert dns_proxy3.running is False
     assert dns_adapter3.events[-1] == "rollback"
+
+
+def test_slow_dns_activation_does_not_block_ui_presence_and_stop_waits_for_rollback(tmp_path):
+    _, _, _, dns_proxy, dns_adapter, _, runtime, orch = _build_env(tmp_path)
+    runtime.apply_signed_policy(_sign_policy(1))
+    orig_apply = dns_adapter.apply_local_dns
+    apply_started = threading.Event()
+
+    def slow_apply(host: str = "127.0.0.1") -> None:
+        apply_started.set()
+        time.sleep(0.15)
+        orig_apply(host)
+
+    dns_adapter.apply_local_dns = slow_apply
+
+    async def scenario() -> float:
+        await orch.start()
+        t0 = time.monotonic()
+        runtime.record_ui_presence(True)
+        elapsed = time.monotonic() - t0
+        assert await asyncio.to_thread(apply_started.wait, 1.0)
+        await orch.stop()
+        return elapsed
+
+    elapsed = asyncio.run(scenario())
+    assert elapsed < 0.1
+    assert dns_adapter.events.index("apply:127.0.0.1") < dns_adapter.events.index("rollback")
+    assert dns_proxy.running is False
+
+    _, _, transport_rev, _, adapter_rev, _, _, orch_rev = _build_env(tmp_path / "ipc_rev")
+    orig_rb = adapter_rev.rollback_dns_config
+
+    def slow_rb() -> None:
+        time.sleep(0.15)
+        orig_rb()
+
+    async def revoked_audit(child_id, cursor=None, limit=5):
+        raise DeviceRevokedError("revoked", status_code=410, error_code="DEVICE_REVOKED")
+
+    adapter_rev.rollback_dns_config = slow_rb
+    transport_rev.fetch_child_audit = revoked_audit
+
+    async def ipc_rev_scenario() -> float:
+        orch_rev._loop = asyncio.get_running_loop()
+        t0 = time.monotonic()
+        with pytest.raises(DeviceRevokedError):
+            await orch_rev.handle_ipc_proxy_call("audit")
+        dt = time.monotonic() - t0
+        await orch_rev.stop()
+        return dt
+
+    assert asyncio.run(ipc_rev_scenario()) < 0.1
+    assert orch_rev._revoked is True
+    assert "rollback" in adapter_rev.events
+
+
+def test_dns_queue_ordering_ephemeral_loop_and_heartbeat_policy_before_add_time(tmp_path):
+    _, _, _, dns_proxy1, adapter1, _, runtime1, orch1 = _build_env(tmp_path / "order")
+    p1, p2 = _sign_policy(1), _sign_policy(2)
+    rb_started = threading.Event()
+    orig_rb1 = adapter1.rollback_dns_config
+
+    def slow_rb1() -> None:
+        rb_started.set()
+        time.sleep(0.12)
+        orig_rb1()
+
+    adapter1.rollback_dns_config = slow_rb1
+
+    async def order_scenario() -> None:
+        orch1._loop = asyncio.get_running_loop()
+        runtime1.record_ui_presence(True)
+        runtime1.apply_signed_policy(p1)
+        await orch1._wait_dns_task()
+        deact = asyncio.create_task(orch1._deactivate_dns_async())
+        assert await asyncio.to_thread(rb_started.wait, 1.0)
+        runtime1.apply_signed_policy(p2)
+        await deact
+        await orch1._wait_dns_task()
+
+    asyncio.run(order_scenario())
+    last_rb = max(i for i, e in enumerate(adapter1.events) if e == "rollback")
+    last_apply = max(i for i, e in enumerate(adapter1.events) if e == "apply:127.0.0.1")
+    assert last_rb < last_apply and orch1._dns_active is True and dns_proxy1.running is True
+
+    _, _, _, dns_proxy2, adapter2, _, runtime2, orch2 = _build_env(tmp_path / "ephemeral")
+    orig_apply2 = adapter2.apply_local_dns
+
+    def slow_apply2(host: str = "127.0.0.1") -> None:
+        time.sleep(0.12)
+        orig_apply2(host)
+
+    adapter2.apply_local_dns = slow_apply2
+
+    async def ephemeral_scenario() -> None:
+        runtime2.record_ui_presence(True)
+        runtime2.apply_signed_policy(p1)
+        runtime2.record_ui_presence(False)
+
+    asyncio.run(ephemeral_scenario())
+    assert dns_proxy2.running is False and orch2._dns_active is False and adapter2.events[-1] == "rollback"
+
+    _, store3, transport3, _, _, _, runtime3, orch3 = _build_env(tmp_path / "hb_order")
+    raw_hcm = deepcopy(EXAMPLES["Policy"])
+    raw_hcm["version"] = 1
+    raw_hcm["key_version"] = TEST_KEY_VER
+    raw_hcm["schedule"]["timezone"] = "Asia/Ho_Chi_Minh"
+    raw_hcm["effective_at"] = "2026-12-01T00:00:00Z"
+    raw_hcm["expires_at"] = "2026-12-12T00:00:00Z"
+    pol_hcm = Policy.model_validate(raw_hcm)
+    sig_hcm = hmac.new(bytes.fromhex(TEST_KEY_HEX), canonical_policy_bytes(pol_hcm), hashlib.sha256).hexdigest()
+    transport3.policies = {1: SignedPolicy(payload=pol_hcm, signature=sig_hcm)}
+    transport3.current_policy_ver = 1
+    t_hb = datetime(2026, 12, 4, 20, 0, 0, tzinfo=timezone.utc)
+    add_cmd = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.ADD_TIME, additional_sec=600,
+        issued_at=t_hb, expires_at=t_hb + timedelta(minutes=10), purge_generation=0,
+    )
+    transport3.heartbeat_outputs.append(
+        HeartbeatOutput(server_time=t_hb, policy_version=1, purge_generation=0, commands=[add_cmd])
+    )
+    assert runtime3.policy is None
+    asyncio.run(orch3.run_heartbeat_once())
+    assert store3.sum_allowance_sec(DEVICE_ID, "2026-12-05") == 600
+
+    async def fail_policy(_device_id):
+        raise TransportError("temporary 503", status_code=503, error_code="SERVER_ERROR")
+
+    lock_cmd = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.LOCK,
+        issued_at=t_hb, expires_at=t_hb + timedelta(minutes=10), purge_generation=0,
+    )
+    transport3.fetch_policy = fail_policy
+    transport3.heartbeat_outputs.append(
+        HeartbeatOutput(server_time=t_hb, policy_version=2, purge_generation=0, commands=[lock_cmd])
+    )
+    with pytest.raises(TransportError):
+        asyncio.run(orch3.run_heartbeat_once())
+    assert runtime3._manual_locked is True
+    assert any(a.command_id == lock_cmd.command_id and a.status == "applied" for a in transport3.command_acks)
+
+
+def test_start_does_not_block_on_slow_ack_and_run_coro_cancels_on_timeout(tmp_path):
+    _, store, transport, _, _, _, runtime, orch = _build_env(tmp_path / "slow_ack")
+    t_now = BASE_UTC
+    cmd = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.LOCK,
+        issued_at=t_now, expires_at=t_now + timedelta(minutes=10), purge_generation=0,
+    )
+    store.record_command_intent(cmd, desired_state="locked")
+    store.mark_command_result(DEVICE_ID, cmd.command_id, "applied", applied_at=t_now, acked=False)
+
+    async def slow_ack(_device_id, _command_id, _ack):
+        await asyncio.sleep(2.0)
+        return Done(completed=True)
+
+    transport.ack_command = slow_ack
+
+    async def run_start():
+        t0 = time.monotonic()
+        await orch.start()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+        assert len(orch._tasks) == 5
+        await orch.stop()
+
+    asyncio.run(run_start())
+
+    cancelled = threading.Event()
+
+    async def slow_proxy(_method, **_kwargs):
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    orch.handle_ipc_proxy_call = slow_proxy
+    srv = NamedPipeServer(runtime, rpc_timeout_sec=0.05)
+    ready = threading.Event()
+    loop_box: list[asyncio.AbstractEventLoop] = []
+    stop_loop = threading.Event()
+
+    def _run_loop():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop_box.append(loop)
+        ready.set()
+        async def _hold():
+            while not stop_loop.is_set():
+                await asyncio.sleep(0.01)
+        loop.run_until_complete(_hold())
+        loop.close()
+
+    th = threading.Thread(target=_run_loop, daemon=True)
+    th.start()
+    assert ready.wait(1.0)
+    try:
+        orch.bind_ipc_server(srv, loop=loop_box[0])
+        with pytest.raises(TimeoutError):
+            srv._on_report(ReportRange(start_day=date(2026, 12, 1), end_day=date(2026, 12, 2)))
+        assert cancelled.wait(1.0)
+        res_timeout = srv.dispatch(IPCRequest(
+            request_id=uuid4(), method="report",
+            report_range=ReportRange(start_day=date(2026, 12, 1), end_day=date(2026, 12, 2)),
+        ))
+        assert res_timeout.error is not None and res_timeout.error.code == "RPC_TIMEOUT"
+    finally:
+        stop_loop.set()
+        th.join(timeout=1.0)
+
+
+def test_startup_purge_deactivates_dns_ack_safety_and_time_anchor_lock(tmp_path):
+    _, store, transport, _, dns_adapter, _, runtime, orch = _build_env(tmp_path / "b1_b2_b3")
+    runtime.apply_signed_policy(_sign_policy(1))
+    runtime.record_ui_presence(True)
+    assert orch._dns_active is True
+    runtime.agent_state = "locked"
+    purge_cmd = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.PURGE,
+        issued_at=BASE_UTC, expires_at=BASE_UTC + timedelta(minutes=10), purge_generation=1,
+    )
+    store.record_command_intent(purge_cmd, desired_state="purged")
+
+    async def run_b1():
+        await orch.start()
+        try:
+            assert store.get_purge_generation() == 1
+            assert orch._dns_active is False and "rollback" in dns_adapter.events
+            assert runtime.agent_state == "ready"
+        finally:
+            await orch.stop()
+
+    asyncio.run(run_b1())
+
+    _, store2, transport2, _, _, _, _, orch2 = _build_env(tmp_path / "b2_b3")
+    c1 = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.LOCK,
+        issued_at=BASE_UTC, expires_at=BASE_UTC + timedelta(minutes=10), purge_generation=0,
+    )
+    store2.record_command_intent(c1, desired_state="locked")
+    store2.mark_command_result(DEVICE_ID, c1.command_id, "failed", error_code="EXECUTION_FAILED", acked=False)
+
+    async def upgrade_during_ack(_did, _cid, ack):
+        store2.record_command_intent(c1, desired_state="locked")
+        store2.mark_command_result(DEVICE_ID, c1.command_id, "applied", applied_at=BASE_UTC, acked=False)
+        return Done(completed=True)
+
+    transport2.ack_command = upgrade_during_ack
+    stale_ack = CommandAck(command_id=c1.command_id, status="failed", error_code="EXECUTION_FAILED")
+    assert asyncio.run(orch2._send_command_ack(stale_ack)) is True
+    assert store2.get_command_record(DEVICE_ID, c1.command_id)["acked"] is False
+
+    c2 = Command(
+        command_id=uuid4(), device_id=DEVICE_ID, kind=CommandKind.UNLOCK,
+        issued_at=BASE_UTC, expires_at=BASE_UTC + timedelta(minutes=10), purge_generation=0,
+    )
+    store2.record_command_intent(c2, desired_state="unlocked")
+    store2.mark_command_result(DEVICE_ID, c2.command_id, "applied", applied_at=BASE_UTC, acked=False)
+    calls = 0
+
+    async def fail_once(_did, _cid, _ack):
+        nonlocal calls
+        calls += 1
+        raise TransportError("offline", status_code=503, error_code="SERVER_ERROR")
+
+    transport2.ack_command = fail_once
+    assert asyncio.run(orch2._flush_unacked_commands()) == 0
+    assert calls == 1
+
+    async def revoke_ack(_did, _cid, _ack):
+        raise DeviceRevokedError("revoked", status_code=410, error_code="DEVICE_REVOKED")
+
+    transport2.ack_command = revoke_ack
+    with pytest.raises(DeviceRevokedError):
+        asyncio.run(orch2.start())
+    assert orch2._tasks == [] and orch2._revoked is True
+
+    errors: list[Exception] = []
+    reads = [0]
+    stop_t = threading.Event()
+    started_r = threading.Event()
+    step = 1000.0
+
+    class _YieldClock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def monotonic_sec(self) -> float:
+            time.sleep(0.0001)
+            return self.now
+
+    clk = _YieldClock()
+    tracker = runtime.time_tracker
+    tracker.clock = clk
+    tracker.sync_server_time(BASE_UTC)
+    max_step = [0.0]
+
+    def _writer():
+        started_r.wait(timeout=1.0)
+        for i in range(1, 25):
+            next_t = i * step
+            max_step[0] = next_t
+            clk.now = next_t
+            tracker.sync_server_time(BASE_UTC + timedelta(seconds=next_t))
+        stop_t.set()
+
+    def _reader():
+        started_r.set()
+        try:
+            while not stop_t.is_set() or reads[0] == 0:
+                est = tracker.estimated_utc()
+                upper = max_step[0]
+                reads[0] += 1
+                assert est <= BASE_UTC + timedelta(seconds=upper + 10.0)
+        except Exception as exc:
+            errors.append(exc)
+
+    tw = threading.Thread(target=_writer)
+    tr = threading.Thread(target=_reader)
+    tw.start()
+    tr.start()
+    tw.join(timeout=3.0)
+    tr.join(timeout=3.0)
+    assert errors == [] and reads[0] > 0
+
+    _, store_p, transport_p, _, _, _, runtime_p, orch_p = _build_env(tmp_path / "p0_4")
+    runtime_p.apply_signed_policy(_sign_policy(1))
+    mid_fetch = threading.Event()
+
+    async def slow_fetch(_did):
+        mid_fetch.set()
+        await asyncio.sleep(0.05)
+        return _sign_policy(2)
+
+    transport_p.fetch_policy = slow_fetch
+
+    async def race_purge():
+        fetch_task = asyncio.create_task(orch_p._sync_policy_once())
+        while not mid_fetch.is_set():
+            await asyncio.sleep(0.005)
+        await orch_p.handle_purge_generation(1, deletion_id=uuid4(), fetch_policy_after=False)
+        with pytest.raises(StaleGenerationError):
+            await fetch_task
+
+    asyncio.run(race_purge())
+    assert store_p.get_purge_generation() == 1
+    assert store_p.load_active_policy() is None

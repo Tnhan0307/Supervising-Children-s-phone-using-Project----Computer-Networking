@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -10,6 +11,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
+
 from agent.config import PipePeerAuthenticator, PipePeerIdentity
 from shared.models import Done, ErrorDetail, IPCRequest, IPCResponse, ReportRange
 
@@ -60,7 +62,7 @@ class NamedPipeServer:
     def __init__(self, runtime=None, expected_sid: str | None = None, expected_session_id: int | None = None,
                  peer_authenticator: PipePeerAuthenticator | None = None, on_child_request=None,
                  on_report=None, on_audit=None, session=None, rpc_timeout_sec: float = RPC_TIMEOUT_SEC) -> None:
-        if isinstance(rpc_timeout_sec, bool) or rpc_timeout_sec <= 0:
+        if isinstance(rpc_timeout_sec, bool) or not isinstance(rpc_timeout_sec, (int, float)) or not math.isfinite(rpc_timeout_sec) or rpc_timeout_sec <= 0:
             raise ValueError("rpc_timeout_sec phải lớn hơn 0")
         self.runtime = runtime
         self.expected_sid = expected_sid
@@ -170,6 +172,8 @@ class NamedPipeServer:
             if self._on_audit is None:
                 return _error_response(req_id, "SERVICE_UNAVAILABLE", "Chưa nối handler lấy nhật ký kiểm toán")
             return IPCResponse(request_id=req_id, result=self._on_audit(request.audit_cursor, request.audit_limit))
+        except TimeoutError:
+            return _error_response(req_id, "RPC_TIMEOUT", "Quá thời gian xử lý yêu cầu IPC")
         except Exception:
             return _error_response(req_id, "UPSTREAM_ERROR", "Không thể xử lý yêu cầu IPC")
 

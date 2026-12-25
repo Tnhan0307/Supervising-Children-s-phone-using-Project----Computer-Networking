@@ -12,6 +12,7 @@ import pytest
 from agent.config import SecretProtector
 from agent.crypto import LocalSecretBox, PolicyKeyRing, PolicyVerificationError, PolicyVerifier
 import agent.offline as offline_mod
+import agent.offline as offline_mod
 from agent.offline import LocalStateStore, StaleGenerationError, persist_batch
 from shared.models import (
     ActivityEvent,
@@ -215,6 +216,14 @@ def test_runtime_checkpoint_crash_recovery_and_validation(tmp_path):
 
     with pytest.raises(ValueError):
         reopened.save_runtime_checkpoint({"active_app_name": r"C:\Windows\notepad.exe"})
+    for bad_cp in (
+        {"active_app_name": ".exe"},
+        {"active_app_name": "bad\x00.exe"},
+        {"used_today_sec": float("nan")},
+        {"purge_generation": True},
+    ):
+        with pytest.raises((ValueError, StaleGenerationError)):
+            reopened.save_runtime_checkpoint(bad_cp)
 
 
 def test_purge_barrier_wipes_old_data_and_blocks_old_generation(tmp_path):
@@ -226,8 +235,12 @@ def test_purge_barrier_wipes_old_data_and_blocks_old_generation(tmp_path):
     store.record_command_intent(cmd0, local_day="2026-12-05")
     store.save_runtime_checkpoint({"local_day": "2026-12-05", "used_today_sec": 500, "active_app_name": "calc.exe"})
 
+    box = LocalSecretBox(_MaskProtector())
+    store.save_encrypted_secret("access_token", "keep-after-purge-tok", box)
+
     deletion_id = uuid4()
     assert store.execute_purge_generation(1, deletion_id=deletion_id) == 1
+    assert store.load_encrypted_secret("access_token", box) == "keep-after-purge-tok"
     assert store.get_purge_generation() == 1
     assert store.load_active_policy() is None
     assert store.count_outbox() == 0
@@ -253,6 +266,18 @@ def test_purge_barrier_wipes_old_data_and_blocks_old_generation(tmp_path):
 
     assert store.execute_purge_generation(1) == 1
     assert store.enqueue_events([_make_event_item()], purge_generation=1) == 1
+
+    orig_cap = offline_mod.MAX_OUTBOX_EVENTS
+    offline_mod.MAX_OUTBOX_EVENTS = 5
+    try:
+        cap_store = _make_store(tmp_path / "cap")
+        ev_items = [_make_event_item(duration_sec=i + 1) for i in range(8)]
+        cap_store.enqueue_events(ev_items)
+        assert cap_store.count_outbox() == 5
+        left = cap_store.dequeue_pending_batch(limit=10)
+        assert [it.event_id for it in left.items] == [it.event_id for it in ev_items[3:]]
+    finally:
+        offline_mod.MAX_OUTBOX_EVENTS = orig_cap
     next_batch = store.dequeue_pending_batch()
     assert next_batch is not None
     assert next_batch.purge_generation == 1

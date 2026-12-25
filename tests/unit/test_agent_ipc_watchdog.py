@@ -1,8 +1,10 @@
+import asyncio
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import struct
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +14,7 @@ from agent.ipc import MAX_FRAME_BYTES, NamedPipeServer, decode_frame, encode_fra
 from agent.offline import LocalStateStore
 from agent.runtime import AgentRuntime
 from shared.models import (
-    ActivityReport, AppRule, AuditPage, ChildRequest, ChildRequestInput,
+    ActivityReport, AppRule, AuditEntry, AuditPage, ChildRequest, ChildRequestInput,
     Done, EventType, IPCRequest, IPCResponse, Policy, ReportRange, TrayStatus,
 )
 from tests.fakes import FakeClock, FakeTransport
@@ -130,10 +132,8 @@ def test_runtime_watchdog_stops_on_visible_false_or_6s_timeout_with_finally_roll
     clock2.advance(5)
     runtime2.tick()
     bad_store.armed = True
-    try:
+    with pytest.raises(RuntimeError):
         runtime2.record_ui_presence(False)
-    except RuntimeError:
-        pass
     assert runtime2.agent_state == "stopping"
     assert finally_stops == ["rolled_back"]
 
@@ -418,3 +418,55 @@ def test_ipc_write_dedupe_and_conflict():
     assert calls == 2
     assert cross_conflict.error is not None and cross_conflict.error.code == "CONFLICT"
 
+
+def test_serve_authenticated_session_frame_limits_and_cleanup():
+    class _FakeAuth:
+        def authenticate_peer(self, _pipe_handle):
+            return PipePeerIdentity(sid="S-1-5-21-1001", session_id=1)
+
+    class _FakePipe:
+        def __init__(self, frames: list[bytes | Exception]) -> None:
+            self.pipe_handle = 1
+            self.frames = list(frames)
+            self.sent: list[bytes] = []
+            self.closed = False
+
+        async def read_frame(self) -> bytes:
+            item = self.frames.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        async def write_frame(self, raw: bytes) -> None:
+            self.sent.append(raw)
+
+        def close(self) -> None:
+            self.closed = True
+
+    big_raw = struct.pack("<I", MAX_FRAME_BYTES + 1)
+    pipe_in = _FakePipe([big_raw, BrokenPipeError("eof")])
+    srv = NamedPipeServer(expected_sid="S-1-5-21-1001", expected_session_id=1, peer_authenticator=_FakeAuth())
+    asyncio.run(srv.serve_authenticated_session(pipe_in))
+    assert pipe_in.closed is True
+    assert IPCResponse.model_validate_json(decode_frame(pipe_in.sent[0])).error.code == "FRAME_TOO_LARGE"
+
+    req = IPCRequest(request_id=uuid4(), method="audit")
+    pipe_out = _FakePipe([encode_frame(req.model_dump_json().encode("utf-8")), EOFError()])
+    base_entry = deepcopy(EXAMPLES["AuditEntry"])
+    rule_tpl = dict(EXAMPLES["Policy"]["app_rules"][0])
+    rule_tpl["reason"] = "r" * 200
+    base_entry["policy_after"] = {
+        **base_entry["policy_after"],
+        "app_rules": [
+            {**rule_tpl, "process_name": f"app{i}.exe"}
+            for i in range(20)
+        ],
+    }
+    huge_items = [AuditEntry.model_validate({**base_entry, "audit_id": str(uuid4())}) for _ in range(15)]
+    srv_out = NamedPipeServer(
+        expected_sid="S-1-5-21-1001", expected_session_id=1, peer_authenticator=_FakeAuth(),
+        on_audit=lambda _c, _l: AuditPage(items=huge_items, next_cursor=None),
+    )
+    asyncio.run(srv_out.serve_authenticated_session(pipe_out))
+    assert pipe_out.closed is True
+    assert IPCResponse.model_validate_json(decode_frame(pipe_out.sent[0])).error.code == "FRAME_TOO_LARGE"

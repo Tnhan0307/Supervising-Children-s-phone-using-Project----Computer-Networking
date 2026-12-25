@@ -6,6 +6,7 @@ import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -16,11 +17,13 @@ from agent.ipc import NamedPipeServer
 from agent.offline import LocalStateStore
 from agent.orchestrator import AgentOrchestrator, DnsProxyController
 from agent.runtime import AgentRuntime
+import agent.service as service_mod
 from agent.service import (
     ENROLL_HANDOFF_ENTROPY,
     SERVICE_NAME,
     AgentServiceRunner,
     OpenGuardKidsService,
+    authorized_uninstall,
     configure_scm_recovery,
     install_service,
     load_device_secrets,
@@ -28,12 +31,13 @@ from agent.service import (
     start_service,
     uninstall_service,
 )
+from agent.transport import DeviceRevokedError, HttpDeviceTransport, TransportError
 from agent.windows import (
     WindowsDPAPIProtector,
     WindowsNamedPipeListener,
     WindowsPipeSession,
 )
-from shared.models import DeviceCredentials, Policy, SignedPolicy
+from shared.models import DeviceCredentials, Done, Policy, SignedPolicy
 from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES, ID
 
@@ -187,9 +191,19 @@ def test_ui_visible_activates_dns_and_ui_loss_rolls_back_before_stopping_proxy(t
 
     async def _scenario() -> str:
         task = asyncio.create_task(runner.run_async())
-        await asyncio.sleep(0.03)
+        deadline = time.monotonic() + 2.0
+        while listener.stopped or not getattr(listener, "_started", False):
+            if runtime.agent_state == "starting":
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.005)
         runtime.record_ui_presence(True)
-        await asyncio.sleep(0.05)
+        deadline = time.monotonic() + 2.0
+        while not (proxy.started and adapter.applied and runtime.usage_tracker.active_app_name == "study.exe"):
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.01)
         assert proxy.started is True
         assert adapter.applied is True
         assert runtime.usage_tracker.active_app_name == "study.exe"
@@ -220,9 +234,14 @@ def test_service_svc_do_run_and_svc_stop_shutdown_cleanup(tmp_path):
     svc = OpenGuardKidsService(runner=runner, service_backend=_FakeServiceBackend())
 
     def _trigger_stop() -> None:
-        time.sleep(0.05)
-        runtime.record_ui_presence(True)
-        time.sleep(0.05)
+        deadline = time.monotonic() + 2.0
+        while runner._loop is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert runner._loop is not None
+        runner._loop.call_soon_threadsafe(runtime.record_ui_presence, True)
+        deadline = time.monotonic() + 2.0
+        while not adapter.applied and time.monotonic() < deadline:
+            time.sleep(0.005)
         svc.SvcStop()
 
     t = threading.Thread(target=_trigger_stop)
@@ -241,9 +260,14 @@ def test_service_svc_do_run_and_svc_stop_shutdown_cleanup(tmp_path):
     svc2 = OpenGuardKidsService(runner=runner2, service_backend=_FakeServiceBackend())
 
     def _trigger_shutdown() -> None:
-        time.sleep(0.05)
-        runtime2.record_ui_presence(True)
-        time.sleep(0.05)
+        deadline = time.monotonic() + 2.0
+        while runner2._loop is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert runner2._loop is not None
+        runner2._loop.call_soon_threadsafe(runtime2.record_ui_presence, True)
+        deadline = time.monotonic() + 2.0
+        while not adapter2.applied and time.monotonic() < deadline:
+            time.sleep(0.005)
         svc2.SvcShutdown()
 
     t2 = threading.Thread(target=_trigger_shutdown)
@@ -460,6 +484,7 @@ def test_cli_six_subcommands_and_run_foreground_default_no_os_dns(tmp_path, monk
             calls.append(("rollback", self.path))
 
     monkeypatch.setattr("agent.service.WindowsDnsConfigManager", _FakeDns)
+    monkeypatch.setattr("agent.service.WindowsDnsGuard", lambda: type("_G", (), {"disable_outbound_dns_guard": lambda self: None})())
     assert main(["run-foreground"]) == 0
     assert main(["run-foreground", "--apply-os-dns", "--ui-timeout", "5"]) == 0
     assert main(["install-service"]) == 0
@@ -468,15 +493,124 @@ def test_cli_six_subcommands_and_run_foreground_default_no_os_dns(tmp_path, monk
     assert main(["rollback-dns"]) == 0
     assert main(["enroll", "--code", "abcd1234", "--device-name", "KidPC", "--no-acl"]) == 0
 
-    assert ("build", False, 10.0, False) in calls
-    assert ("build", True, 5.0, False) in calls
+    assert ("build", False, 10.0, True) in calls
+    assert ("build", True, 5.0, True) in calls
     assert ("install", cfg.data_dir) in calls
     assert ("start",) in calls
     assert ("uninstall", cfg.data_dir) in calls
     assert ("rollback", cfg.dns_snapshot_path) in calls
     assert ("enroll", "ABCD1234", "KidPC") in calls
+    monkeypatch.delenv("OGK_SERVER_CERT_SHA256", raising=False)
+    with pytest.raises(ValueError, match="OGK_SERVER_CERT_SHA256"):
+        main(["enroll", "--code", "abcd1234", "--device-name", "KidPC", "--no-acl"])
     store = LocalStateStore(cfg.db_path)
     box = LocalSecretBox(_ScopedProtector(b"MACHINE"))
     assert store.load_encrypted_secret("child_id", box) == "11111111-1111-1111-1111-111111111111"
     for mod_name in ("win32service", "win32serviceutil", "win32pipe", "win32file", "psutil"):
         assert mod_name not in sys.modules
+
+
+def test_authorized_uninstall_auth_headers_and_cleanup(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.db_path.write_bytes(b"sqlite-data")
+    cfg.device_public_path.write_text(json.dumps({"device_id": str(ID)}), encoding="utf-8")
+    cfg.dns_snapshot_path.write_text("{}", encoding="utf-8")
+
+    seen, actions, csrf_tok = [], [], "c" * 32
+    tr = HttpDeviceTransport(cfg)
+
+    def fake_send(method, path, headers, body):
+        seen.append({"path": path, "headers": {k.lower(): v for k, v in headers.items()}, "body": body})
+        if path == "/api/v1/auth/login":
+            if json.loads(body.decode("utf-8"))["password"] != "StrongPass123!":
+                return 401, {}, b'{"error":{"code":"UNAUTHORIZED","message":"bad password"}}'
+            payload = json.dumps({
+                "schema_version": "1.0",
+                "principal": {"actor_id": ID, "parent_id": ID, "role": "parent", "child_ids": [ID]},
+                "expires_at": "2026-12-30T12:00:00Z", "csrf_token": csrf_tok,
+            }).encode("utf-8")
+            return 200, {"set-cookie": "ogk_session=; Max-Age=0\nogk_session=sess-abc123; HttpOnly"}, payload
+        return 200, {}, Done(completed=True).model_dump_json().encode("utf-8")
+
+    monkeypatch.setattr(tr, "_send_once_sync", fake_send)
+    scm = SimpleNamespace(stop_service=lambda _: actions.append("scm.stop"), remove_service=lambda _: actions.append("scm.remove"))
+    dns = SimpleNamespace(rollback_dns_config=lambda: actions.append("dns.rollback"))
+    guard = SimpleNamespace(disable_outbound_dns_guard=lambda: actions.append("guard.disable"))
+
+    with pytest.raises(TransportError) as exc_info:
+        authorized_uninstall(cfg, username="parent@lab.local", password="wrong-password", transport=tr, dns_manager=dns, scm_backend=scm, dns_guard=guard)
+    assert exc_info.value.status_code == 401 and actions == [] and cfg.db_path.exists()
+
+    seen.clear()
+    res = authorized_uninstall(cfg, username="parent@lab.local", password="StrongPass123!", transport=tr, dns_manager=dns, scm_backend=scm, dns_guard=guard)
+    assert res == {"revoked": True, "uninstalled": True, "device_id": str(ID)}
+    assert [r["path"] for r in seen] == ["/api/v1/auth/login", f"/api/v1/devices/{ID}/revoke", "/api/v1/auth/logout"]
+    rev = seen[1]["headers"]
+    assert rev["cookie"] == "ogk_session=sess-abc123" and rev["x-csrf-token"] == csrf_tok and rev["origin"] == f"https://{tr._netloc}"
+    assert UUID(rev["idempotency-key"])
+    assert actions == ["scm.stop", "scm.remove", "guard.disable", "dns.rollback"]
+    assert not cfg.db_path.exists() and not cfg.device_public_path.exists() and not cfg.dns_snapshot_path.exists()
+    audit_text = (cfg.data_dir / "audit_local.log").read_text(encoding="utf-8")
+    assert "StrongPass123!" not in audit_text and "sess-abc123" not in audit_text
+    assert [json.loads(line)["action"] for line in audit_text.splitlines()] == ["uninstall_service", "authorized_uninstall"]
+
+
+def test_cli_rollback_dns_disables_guard_before_dns_rollback(tmp_path, monkeypatch):
+    order: list[str] = []
+    cfg = _make_config(tmp_path / "cli_lifo")
+    monkeypatch.setattr(AgentConfig, "from_env", classmethod(lambda cls, require_pin=False: cfg))
+    monkeypatch.setattr(
+        service_mod, "WindowsDnsGuard",
+        lambda: SimpleNamespace(disable_outbound_dns_guard=lambda: order.append("guard.disable")),
+    )
+    monkeypatch.setattr(
+        service_mod, "WindowsDnsConfigManager",
+        lambda _p: SimpleNamespace(rollback_dns_config=lambda: order.append("dns.rollback")),
+    )
+    assert main(["rollback-dns"]) == 0
+    assert order == ["guard.disable", "dns.rollback"]
+
+    async def revoke_start():
+        raise DeviceRevokedError("revoked", status_code=410, error_code="DEVICE_REVOKED")
+
+    stopped: list[str] = []
+
+    async def fake_stop():
+        stopped.append("stop")
+
+    fake_rt = SimpleNamespace(clock=FakeClock(), tray_visible=True, agent_state="ready", stop_when_ui_unavailable=lambda: None)
+    fake_orch = SimpleNamespace(runtime=fake_rt, ipc_server=None, _loop=None, _stopped=False, _revoked=True, start=revoke_start, stop=fake_stop)
+    runner = AgentServiceRunner(cfg, fake_orch, startup_ui_timeout_sec=1.0, poll_interval_sec=0.01)
+    assert runner.run() == "revoked" and stopped == ["stop"]
+
+    with pytest.raises(PermissionError):
+        authorized_uninstall(cfg, username="parent@lab.local", password="StrongPass123!", is_admin_fn=lambda: False)
+
+    orig_auth_uninstall = service_mod.authorized_uninstall
+    seen_cli: list[dict] = []
+    monkeypatch.setattr(service_mod, "authorized_uninstall", lambda c, **kw: seen_cli.append(kw) or {"revoked": True, "uninstalled": True})
+    assert main(["authorized-uninstall", "--username", "parent@lab.local"]) == 0
+    assert seen_cli and seen_cli[0]["username"] == "parent@lab.local" and seen_cli[0]["require_pin"] is True
+
+    logged_out: list[str] = []
+    tr_role = HttpDeviceTransport(cfg)
+
+    def fake_wrong_role(method, path, headers, body):
+        if path == "/api/v1/auth/login":
+            payload = json.dumps({
+                "schema_version": "1.0",
+                "principal": {"actor_id": ID, "parent_id": ID, "role": "child-view", "child_ids": [ID]},
+                "expires_at": "2026-12-30T12:00:00Z", "csrf_token": "c" * 32,
+            }).encode("utf-8")
+            return 200, {"set-cookie": "ogk_session=child-sess; HttpOnly"}, payload
+        if path == "/api/v1/auth/logout":
+            logged_out.append(path)
+        return 200, {}, Done(completed=True).model_dump_json().encode("utf-8")
+
+    monkeypatch.setattr(tr_role, "_send_once_sync", fake_wrong_role)
+    cfg.device_public_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.device_public_path.write_text(json.dumps({"device_id": str(ID)}), encoding="utf-8")
+    with pytest.raises(TransportError) as role_exc:
+        orig_auth_uninstall(cfg, username="child@lab.local", password="StrongPass123!", transport=tr_role, is_admin_fn=lambda: True)
+    assert role_exc.value.status_code == 403 and logged_out == ["/api/v1/auth/logout"]

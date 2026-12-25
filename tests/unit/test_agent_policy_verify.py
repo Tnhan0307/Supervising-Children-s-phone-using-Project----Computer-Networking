@@ -10,8 +10,11 @@ import pytest
 
 from agent.config import AgentConfig, SecretProtector
 from agent.crypto import LocalSecretBox, PolicyKeyRing, PolicyVerificationError, PolicyVerifier
+from agent.offline import LocalStateStore
+from agent.runtime import AgentRuntime
 from shared.models import Policy, SignedPolicy
 from shared.signing import canonical_policy_bytes
+from tests.fakes import FakeClock, FakeTransport
 
 VECTOR = json.loads((Path(__file__).parents[1] / "fixtures/policy_signature.json").read_text(encoding="utf-8"))
 FIXTURE_TIME = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
@@ -145,3 +148,40 @@ def test_local_secret_box_protects_and_detects_tamper():
         box.seal_text("")
     with pytest.raises(ValueError):
         box.open_text(b"")
+
+
+def test_restore_from_store_rechecks_hmac_but_keeps_expired_policy_for_fail_open(tmp_path):
+    ring = PolicyKeyRing()
+    ring.set_key(VECTOR["payload"]["key_version"], VECTOR["key_hex"])
+    verifier = PolicyVerifier(ring)
+    signed = SignedPolicy.model_validate({"payload": VECTOR["payload"], "signature": VECTOR["hmac_sha256"]})
+    store = LocalStateStore(tmp_path / "cache.db")
+    store.init_schema()
+    store.save_policy(signed)
+
+    rt_ok = AgentRuntime(
+        FakeClock(), FakeTransport(), store=store, verifier=verifier,
+        device_id=signed.payload.device_id, child_id=signed.payload.child_id,
+        wall_clock_fn=lambda: datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    assert rt_ok.policy is not None and rt_ok.policy.version == signed.payload.version
+
+    tampered = deepcopy(VECTOR["payload"])
+    tampered["version"] = 999
+    tampered["quota"]["weekday_sec"] = 99999
+    store.save_policy(SignedPolicy(payload=Policy.model_validate(tampered), signature=VECTOR["hmac_sha256"]))
+    rt_bad = AgentRuntime(
+        FakeClock(), FakeTransport(), store=store, verifier=verifier,
+        device_id=signed.payload.device_id, child_id=signed.payload.child_id,
+    )
+    assert rt_bad.policy is None
+    assert rt_bad.apply_signed_policy(signed, now_utc=FIXTURE_TIME).version == signed.payload.version
+
+    with store._tx() as conn:
+        conn.execute("UPDATE policy_cache SET signed_policy_json = ? WHERE id = 1", ("{broken-json",))
+    rt_corrupt = AgentRuntime(
+        FakeClock(), FakeTransport(), store=store, verifier=verifier,
+        device_id=signed.payload.device_id, child_id=signed.payload.child_id,
+    )
+    assert rt_corrupt.policy is None
+    assert rt_corrupt.apply_signed_policy(signed, now_utc=FIXTURE_TIME).version == signed.payload.version

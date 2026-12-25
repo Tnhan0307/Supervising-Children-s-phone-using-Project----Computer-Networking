@@ -47,7 +47,8 @@ class PolicyVerifier:
         self.keyring = keyring
 
     def verify(self, signed_policy: SignedPolicy, expected_device_id: UUID, expected_child_id: UUID,
-               current_policy: Policy | None = None, now_utc: datetime | None = None) -> Policy:
+               current_policy: Policy | None = None, now_utc: datetime | None = None,
+               check_time: bool = True) -> Policy:
         if now_utc is None:
             now = datetime.now(timezone.utc)
         elif now_utc.tzinfo is None:
@@ -64,7 +65,7 @@ class PolicyVerifier:
             raise PolicyVerificationError("Chữ ký policy không hợp lệ")
         if payload.device_id != expected_device_id or payload.child_id != expected_child_id:
             raise PolicyVerificationError("Policy không khớp device_id hoặc child_id")
-        if now < payload.effective_at or now >= payload.expires_at:
+        if check_time and (now < payload.effective_at or now >= payload.expires_at):
             raise PolicyVerificationError("Policy chưa có hiệu lực hoặc đã hết hạn")
 
         if current_policy is not None:

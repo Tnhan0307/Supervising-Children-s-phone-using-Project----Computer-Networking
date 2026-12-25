@@ -2,12 +2,15 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
+from agent.app_monitor import normalize_exe_basename
 from agent.config import AgentConfig
-from agent.crypto import LocalSecretBox, PolicyVerifier
+from agent.crypto import LocalSecretBox, PolicyVerificationError, PolicyVerifier
 from shared.models import (
     ActivityEvent,
     BatchReceipt,
@@ -20,6 +23,8 @@ from shared.models import (
     SignedPolicy,
 )
 
+
+MAX_OUTBOX_EVENTS = 5000
 
 class StaleGenerationError(ValueError):
     """Lỗi khi thao tác với dữ liệu thuộc purge_generation cũ hoặc lệch thế hệ."""
@@ -55,7 +60,7 @@ class LocalStateStore:
     """Kho SQLite WAL quản lý cache policy, outbox, command/allowance ledger và purge barrier."""
 
     def __init__(self, db_path: Path | str, busy_timeout_ms: int = 5000) -> None:
-        if isinstance(busy_timeout_ms, bool) or busy_timeout_ms <= 0:
+        if isinstance(busy_timeout_ms, bool) or not isinstance(busy_timeout_ms, int) or busy_timeout_ms <= 0:
             raise ValueError("busy_timeout_ms phải là số nguyên dương")
         self.db_path = Path(db_path)
         self.busy_timeout_ms = busy_timeout_ms
@@ -68,6 +73,7 @@ class LocalStateStore:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         return conn
 
@@ -224,7 +230,7 @@ class LocalStateStore:
                 raise StaleGenerationError("Không được lùi purge_generation")
             now_iso = _now_utc_iso()
             if new_generation == current_gen:
-                if deletion_id is not None:
+                if deletion_id is not None and new_generation > 0:
                     conn.execute(
                         "UPDATE meta_state SET pending_deletion_id = COALESCE(pending_deletion_id, ?), "
                         "pending_deletion_gen = COALESCE(pending_deletion_gen, ?), updated_at = ? WHERE id = 1",
@@ -259,7 +265,7 @@ class LocalStateStore:
         with self._tx() as conn:
             current_gen = self._read_generation(conn)
             target_gen = current_gen if purge_generation is None else purge_generation
-            if target_gen != current_gen:
+            if isinstance(target_gen, bool) or target_gen != current_gen:
                 raise StaleGenerationError("purge_generation của policy không khớp trạng thái hiện tại")
             conn.execute(
                 "INSERT OR REPLACE INTO policy_cache "
@@ -289,17 +295,48 @@ class LocalStateStore:
 
     def store_verified_policy(self, signed_policy: SignedPolicy, verifier: PolicyVerifier, expected_device_id: UUID,
                               expected_child_id: UUID, now_utc: datetime | None = None, purge_generation: int | None = None) -> Policy:
-        active = self.load_active_policy()
-        current_policy = active.payload if active is not None else None
-        verified = verifier.verify(
-            signed_policy,
-            expected_device_id,
-            expected_child_id,
-            current_policy=current_policy,
-            now_utc=now_utc,
-        )
-        self.save_policy(signed_policy, purge_generation=purge_generation)
-        return verified
+        payload = signed_policy.payload
+        raw_json = json.dumps(signed_policy.model_dump(mode="json"), separators=(",", ":"))
+        with self._tx() as conn:
+            current_gen = self._read_generation(conn)
+            target_gen = current_gen if purge_generation is None else purge_generation
+            if isinstance(target_gen, bool) or target_gen != current_gen:
+                raise StaleGenerationError("purge_generation của policy không khớp trạng thái hiện tại")
+            current_policy: Policy | None = None
+            row = conn.execute(
+                "SELECT signed_policy_json, purge_generation FROM policy_cache WHERE id = 1"
+            ).fetchone()
+            if row is not None and int(row["purge_generation"]) == current_gen:
+                try:
+                    active = SignedPolicy.model_validate_json(row["signed_policy_json"])
+                    current_policy = verifier.verify(
+                        active, expected_device_id, expected_child_id, check_time=False,
+                    )
+                except (PolicyVerificationError, ValueError):
+                    current_policy = None
+            verified = verifier.verify(
+                signed_policy,
+                expected_device_id,
+                expected_child_id,
+                current_policy=current_policy,
+                now_utc=now_utc,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO policy_cache "
+                "(id, policy_id, device_id, child_id, version, key_version, signed_policy_json, purge_generation, saved_at) "
+                "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(payload.policy_id),
+                    str(payload.device_id),
+                    str(payload.child_id),
+                    payload.version,
+                    payload.key_version,
+                    raw_json,
+                    target_gen,
+                    _now_utc_iso(),
+                ),
+            )
+            return verified
 
     def enqueue_events(self, items: list[EventItem], purge_generation: int | None = None) -> int:
         if not items:
@@ -307,7 +344,7 @@ class LocalStateStore:
         with self._tx() as conn:
             current_gen = self._read_generation(conn)
             target_gen = current_gen if purge_generation is None else purge_generation
-            if target_gen != current_gen:
+            if isinstance(target_gen, bool) or target_gen != current_gen:
                 raise StaleGenerationError("Chặn enqueue event thuộc generation khác hiện tại")
 
             now_iso = _now_utc_iso()
@@ -330,6 +367,17 @@ class LocalStateStore:
                     (event_id, target_gen, raw_json, digest, now_iso),
                 )
                 inserted += 1
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM event_outbox WHERE purge_generation = ?",
+                (current_gen,),
+            ).fetchone()
+            excess = int(count_row["cnt"]) - MAX_OUTBOX_EVENTS
+            if excess > 0:
+                conn.execute(
+                    "DELETE FROM event_outbox WHERE seq IN ("
+                    "SELECT seq FROM event_outbox WHERE purge_generation = ? ORDER BY seq ASC LIMIT ?)",
+                    (current_gen, excess),
+                )
             return inserted
 
     def dequeue_pending_batch(self, limit: int = 200, batch_id: UUID | None = None) -> EventBatch | None:
@@ -413,8 +461,8 @@ class LocalStateStore:
             ).fetchall()
             return [(UUID(r["event_id"]), str(r["error_code"])) for r in rows]
 
-    def record_command_intent(self, command: Command, desired_state: str | None = None, local_day: str | None = None,
-    ) -> tuple[dict, bool]:
+    def record_command_intent(self, command: Command, desired_state: str | None = None,
+                              local_day: str | None = None, granted_at: datetime | None = None) -> tuple[dict, bool]:
         """Ghi trước intent lệnh và allowance (nếu add_time) để chống thực thi/cộng giờ lặp."""
         did = str(command.device_id)
         cid = str(command.command_id)
@@ -427,6 +475,7 @@ class LocalStateStore:
                 (did, cid),
             ).fetchone()
             now_iso = _now_utc_iso()
+            granted_iso = _to_utc(granted_at).isoformat().replace("+00:00", "Z") if granted_at is not None else now_iso
             if existing is not None:
                 if existing["status"] == "failed":
                     conn.execute(
@@ -440,7 +489,7 @@ class LocalStateStore:
                             "INSERT OR IGNORE INTO allowance_ledger "
                             "(device_id, command_id, local_day, additional_sec, purge_generation, granted_at) "
                             "VALUES (?, ?, ?, ?, ?, ?)",
-                            (did, cid, local_day, command.additional_sec, command.purge_generation, now_iso),
+                            (did, cid, local_day, command.additional_sec, command.purge_generation, granted_iso),
                         )
                     row = conn.execute(
                         "SELECT * FROM command_ledger WHERE device_id = ? AND command_id = ?",
@@ -459,13 +508,54 @@ class LocalStateStore:
                     "INSERT OR IGNORE INTO allowance_ledger "
                     "(device_id, command_id, local_day, additional_sec, purge_generation, granted_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (did, cid, local_day, command.additional_sec, command.purge_generation, now_iso),
+                    (did, cid, local_day, command.additional_sec, command.purge_generation, granted_iso),
                 )
             row = conn.execute(
                 "SELECT * FROM command_ledger WHERE device_id = ? AND command_id = ?",
                 (did, cid),
             ).fetchone()
             return _row_to_command(row), True
+
+    def record_command_rejected(self, command: Command, error_code: str, desired_state: str | None = None,
+                                acked: bool = False) -> dict:
+        did = str(command.device_id)
+        cid = str(command.command_id)
+        clean_error = error_code[:80] if error_code else None
+        with self._tx() as conn:
+            current_gen = self._read_generation(conn)
+            if command.purge_generation < current_gen:
+                raise StaleGenerationError("Lệnh thuộc purge_generation cũ hơn thiết bị")
+            existing = conn.execute(
+                "SELECT * FROM command_ledger WHERE device_id = ? AND command_id = ?",
+                (did, cid),
+            ).fetchone()
+            if existing is not None and existing["status"] in {"applied", "rejected"}:
+                return _row_to_command(existing)
+            now_iso = _now_utc_iso()
+            conn.execute("DELETE FROM allowance_ledger WHERE device_id = ? AND command_id = ?", (did, cid))
+            if existing is not None:
+                conn.execute(
+                    "UPDATE command_ledger SET desired_state = ?, status = 'rejected', applied_at = NULL, "
+                    "error_code = ?, acked = ?, purge_generation = ?, recorded_at = ? "
+                    "WHERE device_id = ? AND command_id = ?",
+                    (desired_state, clean_error, 1 if acked else 0, command.purge_generation, now_iso, did, cid),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO command_ledger ("
+                    "device_id, command_id, kind, desired_state, additional_sec, status, "
+                    "applied_at, error_code, acked, purge_generation, recorded_at"
+                    ") VALUES (?, ?, ?, ?, ?, 'rejected', NULL, ?, ?, ?, ?)",
+                    (
+                        did, cid, command.kind.value, desired_state, command.additional_sec,
+                        clean_error, 1 if acked else 0, command.purge_generation, now_iso,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM command_ledger WHERE device_id = ? AND command_id = ?",
+                (did, cid),
+            ).fetchone()
+            return _row_to_command(row)
 
     def mark_command_result(self, device_id: UUID, command_id: UUID, status: str,
                             applied_at: datetime | None = None, error_code: str | None = None, acked: bool = False) -> dict:
@@ -550,21 +640,45 @@ class LocalStateStore:
             else:
                 row = conn.execute(
                     "SELECT COALESCE(SUM(additional_sec), 0) AS total FROM allowance_ledger "
-                    "WHERE device_id = ? AND purge_generation = ? AND (local_day = ? OR local_day IS NULL)",
+                    "WHERE device_id = ? AND purge_generation = ? AND local_day = ?",
                     (did, current_gen, local_day),
                 ).fetchone()
             return int(row["total"])
 
+    def bind_pending_allowance_days(self, device_id: UUID, timezone_name: str) -> int:
+        tz = ZoneInfo(timezone_name)
+        did = str(device_id)
+        with self._tx() as conn:
+            current_gen = self._read_generation(conn)
+            rows = conn.execute(
+                "SELECT command_id, granted_at FROM allowance_ledger "
+                "WHERE device_id = ? AND purge_generation = ? AND local_day IS NULL",
+                (did, current_gen),
+            ).fetchall()
+            for r in rows:
+                day = _parse_utc(r["granted_at"]).astimezone(tz).date().isoformat()
+                conn.execute(
+                    "UPDATE allowance_ledger SET local_day = ? WHERE device_id = ? AND command_id = ?",
+                    (day, did, r["command_id"]),
+                )
+            return len(rows)
+
     def save_runtime_checkpoint(self, checkpoint: dict) -> None:
         used_today_sec = checkpoint.get("used_today_sec", 0)
-        if isinstance(used_today_sec, bool) or used_today_sec < 0:
+        if (
+            isinstance(used_today_sec, bool)
+            or not isinstance(used_today_sec, (int, float))
+            or not math.isfinite(used_today_sec)
+            or used_today_sec < 0
+        ):
             raise ValueError("used_today_sec không hợp lệ")
+        used_today_sec = int(used_today_sec)
 
         app_name = checkpoint.get("active_app_name")
-        if app_name is not None and (
-            not app_name or not app_name.lower().endswith(".exe") or any(ch in app_name for ch in "/\\:\n\r")
-        ):
-            raise ValueError("active_app_name chỉ được chứa basename .exe")
+        if app_name is not None:
+            if not isinstance(app_name, str) or any(ch in app_name for ch in "/\\:\n\r\x00"):
+                raise ValueError("active_app_name chỉ được chứa basename .exe")
+            app_name = normalize_exe_basename(app_name)
 
         server_anchor = checkpoint.get("server_anchor_utc")
         app_started = checkpoint.get("active_app_started_utc")
@@ -574,7 +688,7 @@ class LocalStateStore:
 
         with self._tx() as conn:
             current_gen = self._read_generation(conn)
-            if purge_gen != current_gen:
+            if isinstance(purge_gen, bool) or purge_gen != current_gen:
                 raise StaleGenerationError("Checkpoint không khớp purge_generation hiện tại")
             conn.execute(
                 "UPDATE runtime_checkpoint SET local_day = ?, used_today_sec = ?, server_anchor_utc = ?, "

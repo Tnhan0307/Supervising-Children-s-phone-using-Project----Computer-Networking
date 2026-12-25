@@ -1,6 +1,8 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -83,10 +85,12 @@ def _get_current_process_session_id() -> int | None:
         return None
     return int(sid.value)
 
-def _parse_wts_lock_state(session_state: int, session_flags: int) -> bool | None:
-    if session_state == 4 or session_flags == 0:
+def _parse_wts_lock_state(session_state: int, session_flags: int, *, in_session0: bool = False) -> bool | None:
+    if session_state in {4, 6, 7} or session_flags == 0:
         return True
     if session_flags == 1:
+        return False
+    if in_session0 and session_state == 0 and session_flags == -1:
         return False
     return None
 
@@ -189,7 +193,7 @@ class WindowsPipeSecurity(PipePeerAuthenticator):
 
 class WindowsProcessInspector(ProcessInspector):
     def __init__(self, inspector_backend=None, terminate_timeout_sec: float = 2.0) -> None:
-        if isinstance(terminate_timeout_sec, bool) or terminate_timeout_sec <= 0:
+        if isinstance(terminate_timeout_sec, bool) or not isinstance(terminate_timeout_sec, (int, float)) or not math.isfinite(terminate_timeout_sec) or terminate_timeout_sec <= 0:
             raise ValueError("terminate_timeout_sec phải lớn hơn 0")
         self._backend = inspector_backend
         self.terminate_timeout_sec = float(terminate_timeout_sec)
@@ -272,6 +276,9 @@ class WindowsSessionMonitor(SessionMonitor):
     def get_idle_seconds(self) -> float:
         if self._backend is not None:
             if getattr(self._backend, "current_session_id", None) == 0 and hasattr(self._backend, "get_wts_input_times"):
+                winstation = getattr(self._backend, "winstation_name", None)
+                if winstation is not None and str(winstation).strip().lower() == "console":
+                    return 0.0
                 cur_time, last_input = self._backend.get_wts_input_times()
                 if last_input <= 0 or cur_time < last_input:
                     return 0.0
@@ -326,6 +333,9 @@ class WindowsSessionMonitor(SessionMonitor):
                 if not buf.value or size.value < ctypes.sizeof(_WTSInfoW):
                     return 0.0
                 info = _WTSInfoW.from_address(buf.value)
+                # WTSINFOW.LastInputTime không cập nhật trên phiên Console cục bộ.
+                if str(info.WinStationName).strip().lower() == "console":
+                    return 0.0
                 if info.LastInputTime <= 0 or info.CurrentTime < info.LastInputTime:
                     return 0.0
                 return (info.CurrentTime - info.LastInputTime) / 10_000_000.0
@@ -368,10 +378,13 @@ class WindowsSessionMonitor(SessionMonitor):
     def is_session_locked(self) -> bool:
         if self._backend is not None:
             if hasattr(self._backend, "get_wts_session_ex"):
+                in_session0 = getattr(self._backend, "current_session_id", None) == 0
                 state, flags = self._backend.get_wts_session_ex()
-                parsed = _parse_wts_lock_state(state, flags)
+                parsed = _parse_wts_lock_state(state, flags, in_session0=in_session0)
                 if parsed is not None:
                     return parsed
+                if in_session0:
+                    return state != 0
                 if hasattr(self._backend, "open_input_desktop_locked"):
                     return bool(self._backend.open_input_desktop_locked())
             return bool(self._backend.is_session_locked())
@@ -409,6 +422,7 @@ class WindowsSessionMonitor(SessionMonitor):
         wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
         wts.WTSFreeMemory.restype = None
 
+        in_session0 = _get_current_process_session_id() == 0
         buf = ctypes.c_void_p()
         size = wintypes.DWORD(0)
         if wts.WTSQuerySessionInformationW(None, session_id, 25, ctypes.byref(buf), ctypes.byref(size)):
@@ -416,12 +430,14 @@ class WindowsSessionMonitor(SessionMonitor):
                 if buf.value and size.value >= ctypes.sizeof(_WTSInfoExW):
                     info_ex = _WTSInfoExW.from_address(buf.value)
                     if info_ex.Level == 1:
-                        parsed = _parse_wts_lock_state(info_ex.Data.SessionState, info_ex.Data.SessionFlags)
+                        parsed = _parse_wts_lock_state(info_ex.Data.SessionState, info_ex.Data.SessionFlags, in_session0=in_session0)
                         if parsed is not None:
                             return parsed
             finally:
                 if buf.value:
                     wts.WTSFreeMemory(buf)
+        if in_session0:
+            return False
 
         user32 = ctypes.windll.user32
         user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -473,10 +489,106 @@ class WindowsWorkstationLocker(WorkstationLocker):
         if not user32.LockWorkStation():
             raise OSError("LockWorkStation thất bại")
 
+def _filter_ipv4(ips: tuple[str, ...]) -> tuple[str, ...]:
+    result: list[str] = []
+    for raw_ip in ips:
+        parsed = ipaddress.ip_address(raw_ip.strip())
+        if isinstance(parsed, ipaddress.IPv4Address):
+            result.append(str(parsed))
+    return tuple(result)
+
+def _build_blocked_ipv4_ranges(allowed_remote_ips: tuple[str, ...] = ()) -> str:
+    remaining = [ipaddress.IPv4Network("0.0.0.0/0")]
+    exclusions = [ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv4Network("127.0.0.0/8")]
+    for ip_str in _filter_ipv4(allowed_remote_ips):
+        exclusions.append(ipaddress.IPv4Network(f"{ip_str}/32"))
+    for excl in exclusions:
+        next_remaining: list[ipaddress.IPv4Network] = []
+        for net in remaining:
+            if excl.subnet_of(net):
+                if net != excl:
+                    next_remaining.extend(net.address_exclude(excl))
+            elif not net.subnet_of(excl):
+                next_remaining.append(net)
+        remaining = next_remaining
+    return ",".join(str(net) for net in ipaddress.collapse_addresses(remaining))
+
+class WindowsDnsGuard:
+    def __init__(self, allowed_remote_ips: tuple[str, ...] = (), command_runner=None, rule_prefix: str = "OGK_DNS_Guard") -> None:
+        self.allowed_remote_ips = _filter_ipv4(allowed_remote_ips)
+        self._runner = command_runner
+        self.rule_prefix = rule_prefix
+
+    def _run_cmd(self, args: list[str]) -> str:
+        if self._runner is not None:
+            return str(self._runner(args) or "")
+        completed = subprocess.run(args, capture_output=True, text=True, check=True, timeout=15)
+        return completed.stdout
+
+    def enable_outbound_dns_guard(self, allowed_remote_ips: tuple[str, ...] | None = None) -> None:
+        allowed = self.allowed_remote_ips if allowed_remote_ips is None else allowed_remote_ips
+        remote_ips = _build_blocked_ipv4_ranges(allowed)
+        self.disable_outbound_dns_guard()
+        try:
+            for proto in ("UDP", "TCP"):
+                self._run_cmd([
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={self.rule_prefix}_{proto}_53",
+                    "dir=out", "action=block", f"protocol={proto}",
+                    "remoteport=53", f"remoteip={remote_ips}", "profile=any",
+                ])
+        except Exception:
+            self.disable_outbound_dns_guard()
+            raise
+
+    def disable_outbound_dns_guard(self) -> None:
+        for proto in ("UDP", "TCP"):
+            try:
+                self._run_cmd([
+                    "netsh", "advfirewall", "firewall", "delete", "rule",
+                    f"name={self.rule_prefix}_{proto}_53",
+                ])
+            except Exception:
+                pass
+
+    def detect_manual_dns_change(self, expected_host: str = "127.0.0.1") -> list[dict]:
+        expected = _validate_ipv4(expected_host)
+        script = (
+            "$res = @(); "
+            "foreach ($a in Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }) { "
+            "$svrs = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses); "
+            "$res += [pscustomobject]@{ interface_index = [int]$a.ifIndex; alias = [string]$a.Name; "
+            "servers = $svrs } }; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        raw = self._run_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]).strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if not parsed:
+            return []
+        items = parsed if isinstance(parsed, list) else [parsed]
+        drifted: list[dict] = []
+        for item in items:
+            raw_svrs = item.get("servers") or []
+            if isinstance(raw_svrs, str):
+                raw_svrs = [raw_svrs]
+            servers = [_validate_ipv4(s) for s in raw_svrs if s]
+            if servers != [expected]:
+                drifted.append({
+                    "interface_index": int(item["interface_index"]),
+                    "alias": str(item.get("alias", "")),
+                    "servers": servers,
+                })
+        return drifted
+
 class WindowsDnsConfigManager(DnsAdapterManager):
-    def __init__(self, snapshot_path: Path, command_runner=None) -> None:
+    def __init__(self, snapshot_path: Path, command_runner=None, dns_guard: WindowsDnsGuard | None = None) -> None:
         self.snapshot_path = Path(snapshot_path)
         self._runner = command_runner
+        self.dns_guard = dns_guard
+        self._lock = threading.RLock()
 
     def _run_cmd(self, args: list[str]) -> str:
         if self._runner is not None:
@@ -504,6 +616,8 @@ class WindowsDnsConfigManager(DnsAdapterManager):
         if not raw:
             return []
         parsed = json.loads(raw)
+        if not parsed:
+            return []
         items = parsed if isinstance(parsed, list) else [parsed]
         adapters: list[dict] = []
         for item in items:
@@ -539,60 +653,89 @@ class WindowsDnsConfigManager(DnsAdapterManager):
         return adapters
 
     def snapshot_dns_config(self) -> None:
-        if self._load_snapshot() is not None:
-            return
-        adapters = self._query_active_adapters()
-        if not adapters:
-            return
-        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"schema_version": "1.0", "adapters": adapters}, indent=2)
-        tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
-        tmp_path.write_text(payload + "\n", encoding="utf-8")
-        os.replace(tmp_path, self.snapshot_path)
+        with self._lock:
+            if self._load_snapshot() is not None:
+                return
+            adapters = self._query_active_adapters()
+            if not adapters:
+                return
+            self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"schema_version": "1.0", "adapters": adapters}, indent=2)
+            tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
+            tmp_path.write_text(payload + "\n", encoding="utf-8")
+            os.replace(tmp_path, self.snapshot_path)
 
     def apply_local_dns(self, host: str = "127.0.0.1") -> None:
         target_ip = _validate_ipv4(host)
-        if self._load_snapshot() is None:
-            self.snapshot_dns_config()
-        adapters = self._load_snapshot() or []
-        try:
-            for ad in adapters:
-                idx = int(ad["interface_index"])
-                self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{target_ip}')")
-        except Exception:
-            self.rollback_dns_config()
-            raise
-        try:
-            self._run_cmd(["ipconfig", "/flushdns"])
-        except Exception:
-            pass
+        with self._lock:
+            if self._load_snapshot() is None:
+                self.snapshot_dns_config()
+            adapters = self._load_snapshot() or []
+            try:
+                for ad in adapters:
+                    idx = int(ad["interface_index"])
+                    self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{target_ip}')")
+                if adapters and self.dns_guard is not None:
+                    self.dns_guard.enable_outbound_dns_guard()
+            except Exception:
+                self.rollback_dns_config()
+                raise
+            try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
 
     def rollback_dns_config(self) -> None:
-        adapters = self._load_snapshot()
-        if adapters is None:
-            return
         errors: list[Exception] = []
-        for ad in adapters:
+        with self._lock:
+            if self.dns_guard is not None:
+                self.dns_guard.disable_outbound_dns_guard()
+            adapters = self._load_snapshot()
+            if adapters is None:
+                return
+            for ad in adapters:
+                try:
+                    idx = int(ad["interface_index"])
+                    guard = f"if (Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue)"
+                    if ad.get("mode") == "static" and ad.get("servers"):
+                        ips = ",".join(f"'{_validate_ipv4(s)}'" for s in ad["servers"])
+                        self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ({ips}) }}")
+                    else:
+                        self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses }}")
+                except Exception as exc:
+                    errors.append(exc)
             try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
+            if errors:
+                raise errors[0]
+            try:
+                self.snapshot_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def reconcile_dns_if_changed(self, expected_host: str = "127.0.0.1") -> list[dict]:
+        with self._lock:
+            snapshot = self._load_snapshot()
+            if self.dns_guard is None or snapshot is None:
+                return []
+            expected = _validate_ipv4(expected_host)
+            tracked = {int(ad["interface_index"]) for ad in snapshot}
+            drifted = [
+                ad for ad in self.dns_guard.detect_manual_dns_change(expected)
+                if int(ad["interface_index"]) in tracked
+            ]
+            if not drifted:
+                return []
+            for ad in drifted:
                 idx = int(ad["interface_index"])
-                guard = f"if (Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue)"
-                if ad.get("mode") == "static" and ad.get("servers"):
-                    ips = ",".join(f"'{_validate_ipv4(s)}'" for s in ad["servers"])
-                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ({ips}) }}")
-                else:
-                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses }}")
-            except Exception as exc:
-                errors.append(exc)
-        try:
-            self._run_cmd(["ipconfig", "/flushdns"])
-        except Exception:
-            pass
-        if errors:
-            raise errors[0]
-        try:
-            self.snapshot_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+                self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{expected}')")
+            try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
+            return drifted
 
 def resolve_session_user_sid(session_id: int) -> str:
     try:
@@ -624,12 +767,14 @@ def _cancel_pipe_io(pipe_handle: object) -> None:
 
 class WindowsPipeSession:
     """Phiên đọc/ghi khung Named Pipe 4-byte LE, chặn vượt trần 64 KiB trước khi đọc payload."""
-    def __init__(self, pipe_handle: object, max_frame_bytes: int = MAX_FRAME_BYTES, pipe_backend=None) -> None:
+    def __init__(self, pipe_handle: object, max_frame_bytes: int = MAX_FRAME_BYTES, pipe_backend=None,
+                 executor: ThreadPoolExecutor | None = None) -> None:
         if isinstance(max_frame_bytes, bool) or max_frame_bytes < 1:
             raise ValueError("max_frame_bytes phải >= 1")
         self.pipe_handle = pipe_handle
         self.max_frame_bytes = int(max_frame_bytes)
         self._backend = pipe_backend
+        self._executor = executor
         self._closed = False
 
     def _read_chunk(self, size: int) -> bytes:
@@ -684,9 +829,14 @@ class WindowsPipeSession:
             raise
 
     async def read_frame(self) -> bytes:
+        if self._executor is not None:
+            return await asyncio.get_running_loop().run_in_executor(self._executor, self._read_frame_sync)
         return await asyncio.to_thread(self._read_frame_sync)
 
     async def write_frame(self, raw: bytes) -> None:
+        if self._executor is not None:
+            await asyncio.get_running_loop().run_in_executor(self._executor, self._write_frame_sync, raw)
+            return
         await asyncio.to_thread(self._write_frame_sync, raw)
 
     def close(self) -> None:
@@ -717,7 +867,7 @@ class WindowsNamedPipeListener:
     """Lắng nghe Named Pipe cục bộ (chặn mạng LAN) và giao phiên cho NamedPipeServer."""
     def __init__(self, pipe_name: str, ipc_server: NamedPipeServer,
                  pipe_security: WindowsPipeSecurity | None = None, child_sid: str = "S-1-5-32-545",
-                 max_instances: int = 16, listener_backend=None) -> None:
+                 max_instances: int = 4, listener_backend=None) -> None:
         if isinstance(max_instances, bool) or max_instances < 1:
             raise ValueError("max_instances phải >= 1")
         self.pipe_name = pipe_name
@@ -730,6 +880,7 @@ class WindowsNamedPipeListener:
         self._first_instance = True
         self._accept_lock = threading.Lock()
         self._pending_accept_handle: object | None = None
+        self._executor: ThreadPoolExecutor | None = None
         self._accept_task: asyncio.Task | None = None
         self._client_tasks: set[asyncio.Task] = set()
         self._sessions: set[WindowsPipeSession] = set()
@@ -738,7 +889,11 @@ class WindowsNamedPipeListener:
         is_first = self._first_instance
         if self._backend is not None:
             self._first_instance = False
-            return self._backend.accept_once(self.pipe_name, self.child_sid, 0x00000008, self.max_instances, is_first)
+            session = self._backend.accept_once(self.pipe_name, self.child_sid, 0x00000008, self.max_instances, is_first)
+            if session is not None and self._stopped:
+                session.close()
+                return None
+            return session
         import win32file
         import win32pipe
 
@@ -762,21 +917,33 @@ class WindowsNamedPipeListener:
         try:
             win32pipe.ConnectNamedPipe(handle, None)
         except Exception as exc:
-            with self._accept_lock:
-                self._pending_accept_handle = None
             winerr = getattr(exc, "winerror", None)
             if winerr != 535:
+                with self._accept_lock:
+                    self._pending_accept_handle = None
+                    stopped = self._stopped
                 try:
                     win32file.CloseHandle(handle)
                 except Exception:
                     pass
-                if self._stopped or winerr == 995:
+                if stopped or winerr == 995:
                     return None
                 raise
-        else:
-            with self._accept_lock:
-                self._pending_accept_handle = None
-        return WindowsPipeSession(handle)
+        with self._accept_lock:
+            self._pending_accept_handle = None
+            stopped = self._stopped
+            executor = self._executor
+        if stopped:
+            try:
+                win32pipe.DisconnectNamedPipe(handle)
+            except Exception:
+                pass
+            try:
+                win32file.CloseHandle(handle)
+            except Exception:
+                pass
+            return None
+        return WindowsPipeSession(handle, executor=executor)
 
     async def _handle_session(self, session: WindowsPipeSession) -> None:
         self._sessions.add(session)
@@ -789,9 +956,26 @@ class WindowsNamedPipeListener:
             session.close()
 
     async def _accept_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def _close_late(done_fut) -> None:
+            if done_fut.cancelled():
+                return
+            try:
+                late = done_fut.result()
+            except Exception:
+                return
+            if late is not None and self._stopped:
+                late.close()
+
         while not self._stopped:
             try:
-                session = await asyncio.to_thread(self._accept_once_sync)
+                if self._executor is not None:
+                    fut = loop.run_in_executor(self._executor, self._accept_once_sync)
+                else:
+                    fut = asyncio.ensure_future(asyncio.to_thread(self._accept_once_sync))
+                fut.add_done_callback(_close_late)
+                session = await fut
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -803,6 +987,9 @@ class WindowsNamedPipeListener:
                 if session is not None:
                     session.close()
                 return
+            if isinstance(session, WindowsPipeSession) and session._executor is None and self._executor is not None:
+                session._executor = self._executor
+            self._sessions.add(session)
             task = asyncio.create_task(self._handle_session(session))
             self._client_tasks.add(task)
             task.add_done_callback(self._client_tasks.discard)
@@ -817,11 +1004,13 @@ class WindowsNamedPipeListener:
             pending = self._pending_accept_handle
             if pending is not None:
                 _cancel_pipe_io(pending)
+        import ntsecuritycon
         import win32file
 
+        access = _pipe_client_access_mask(ntsecuritycon.FILE_GENERIC_READ, ntsecuritycon.FILE_GENERIC_WRITE)
         try:
             handle = win32file.CreateFile(
-                self.pipe_name, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                self.pipe_name, access,
                 0, None, win32file.OPEN_EXISTING, 0, None,
             )
             win32file.CloseHandle(handle)
@@ -834,6 +1023,11 @@ class WindowsNamedPipeListener:
         with self._accept_lock:
             self._stopped = False
             self._first_instance = True
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self.max_instances + 2,
+                    thread_name_prefix="ogk-pipe",
+                )
         self._accept_task = asyncio.create_task(self._accept_loop())
 
     async def stop(self) -> None:
@@ -849,6 +1043,11 @@ class WindowsNamedPipeListener:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._accept_task = None
+        with self._accept_lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 class WindowsScmBackend:
@@ -874,22 +1073,35 @@ class WindowsScmBackend:
 
     def remove_service(self, name: str) -> None:
         import win32serviceutil
-        win32serviceutil.RemoveService(name)
+        try:
+            win32serviceutil.RemoveService(name)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) != 1060:
+                raise
+
+def is_process_admin() -> bool:
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 def install_service(config=None, acl_manager=None, scm_backend=None, runner=None) -> None:
     from agent.service import install_service as _install
     _install(config=config, acl_manager=acl_manager, scm_backend=scm_backend, runner=runner)
 
-
 def start_service(service_name: str = "OpenGuardKidsAgent", scm_backend=None) -> None:
     from agent.service import start_service as _start
     _start(service_name=service_name, scm_backend=scm_backend)
 
-
-def uninstall_service(config=None, dns_manager=None, scm_backend=None) -> None:
+def uninstall_service(config=None, dns_manager=None, scm_backend=None, dns_guard=None) -> None:
     from agent.service import uninstall_service as _uninstall
-    _uninstall(config=config, dns_manager=dns_manager, scm_backend=scm_backend)
+    _uninstall(config=config, dns_manager=dns_manager, scm_backend=scm_backend, dns_guard=dns_guard)
 
+def authorized_uninstall(config=None, **kwargs) -> dict:
+    from agent.service import authorized_uninstall as _auth_uninstall
+    return _auth_uninstall(config=config, **kwargs)
 
 _WIN32_SERVICE_CLASS = None
 

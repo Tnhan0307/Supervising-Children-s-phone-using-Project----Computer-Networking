@@ -34,8 +34,20 @@ def compute_executable_sha256(path: Path | str, cache: dict[tuple[str, int, int]
             digest.update(chunk)
     result = digest.hexdigest()
     if cache is not None:
+        while len(cache) >= 512:
+            cache.pop(next(iter(cache)))
         cache[key] = result
     return result
+
+def _resolve_snapshot_name(snapshot: ProcessSnapshot) -> str | None:
+    for candidate in (snapshot.process_name, snapshot.executable_path):
+        if candidate is None:
+            continue
+        try:
+            return normalize_exe_basename(candidate)
+        except ValueError:
+            continue
+    return None
 
 class AppRuleEvaluator:
     """Đối chiếu tiến trình với AppRule theo cả SHA-256 lẫn tên .exe."""
@@ -43,8 +55,8 @@ class AppRuleEvaluator:
     def __init__(self) -> None:
         self._hash_cache: dict[tuple[str, int, int], str] = {}
 
-    def _resolve_sha256(self, snapshot: ProcessSnapshot) -> str | None:
-        if snapshot.executable_sha256:
+    def resolve_sha256(self, snapshot: ProcessSnapshot) -> str | None:
+        if snapshot.executable_sha256 and snapshot.executable_sha256.strip():
             return snapshot.executable_sha256.strip().lower()
         if snapshot.executable_path is None:
             return None
@@ -53,21 +65,11 @@ class AppRuleEvaluator:
         except OSError:
             return None
 
-    def _resolve_name(self, snapshot: ProcessSnapshot) -> str | None:
-        for candidate in (snapshot.process_name, snapshot.executable_path):
-            if candidate is None:
-                continue
-            try:
-                return normalize_exe_basename(candidate)
-            except ValueError:
-                continue
-        return None
-
     def evaluate(self, snapshot: ProcessSnapshot, app_rules: list[AppRule]) -> AppRule | None:
         if not app_rules:
             return None
-        exe_hash = self._resolve_sha256(snapshot)
-        proc_name = self._resolve_name(snapshot)
+        exe_hash = self.resolve_sha256(snapshot)
+        proc_name = _resolve_snapshot_name(snapshot)
         if exe_hash is None and proc_name is None:
             return None
 
@@ -103,14 +105,7 @@ class ForegroundUsageTracker:
         )
 
     def _extract_name(self, snapshot: ProcessSnapshot) -> str | None:
-        for candidate in (snapshot.process_name, snapshot.executable_path):
-            if candidate is None:
-                continue
-            try:
-                return normalize_exe_basename(candidate)
-            except ValueError:
-                continue
-        return None
+        return _resolve_snapshot_name(snapshot)
 
     def flush_active_segment(self, now_utc: datetime, policy: Policy) -> list[ActivityEvent]:
         ts = _to_utc_sec(now_utc)
@@ -146,8 +141,11 @@ class ForegroundUsageTracker:
         events.append(self._make_event(ts, EventType.APP_START, app_name, 0, policy))
         return events
 
-    def build_blocked_app_event(self, snapshot: ProcessSnapshot, now_utc: datetime, policy: Policy) -> ActivityEvent:
+    def build_blocked_app_event(self, snapshot: ProcessSnapshot, now_utc: datetime, policy: Policy,
+                                fallback_subject: str | None = None) -> ActivityEvent:
         app_name = self._extract_name(snapshot)
+        if app_name is None and fallback_subject is not None:
+            app_name = normalize_exe_basename(fallback_subject)
         if app_name is None:
             raise ValueError("Tiến trình bị chặn không có tên .exe hợp lệ")
         return self._make_event(_to_utc_sec(now_utc), EventType.BLOCKED_APP, app_name, 0, policy)

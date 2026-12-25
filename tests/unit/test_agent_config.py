@@ -123,3 +123,17 @@ def test_direct_init_normalizes_origin_and_hex_fields():
     assert cfg.policy_hmac_key_hex == hmac_key.lower()
     with pytest.raises(ConfigError):
         AgentConfig(public_origin="https://localhost:8443//")
+    for bad_origin in (
+        "https://user:pass@localhost:8443",
+        "https://local\r\nhost:8443",
+        "https://localhost:0",
+        "https://localhost:99999",
+        "https://[::1",
+        "https://localhost:8443?",
+    ):
+        with pytest.raises(ConfigError):
+            AgentConfig(public_origin=bad_origin)
+    with pytest.raises(ConfigError):
+        AgentConfig(offline_expiry_days=7.5)
+    with pytest.raises(ConfigError):
+        AgentConfig(dns_bind_port=53.5)
