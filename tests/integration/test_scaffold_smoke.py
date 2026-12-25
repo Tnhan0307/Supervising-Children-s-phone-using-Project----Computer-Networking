@@ -32,6 +32,6 @@ def test_app_factory_health_docs_and_imports_have_no_os_activation():
         importlib.import_module(module)
     with TestClient(create_app()) as client:
         health = client.get("/healthz")
-        assert health.json() == {"status": "scaffold_only", "business_ready": False}
+        assert health.json() == {"status": "ok", "business_ready": True}
         assert client.get("/docs").status_code == 200
         assert client.get("/openapi.json").status_code == 200

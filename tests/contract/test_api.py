@@ -28,6 +28,12 @@ def test_openapi_and_generated_reference_match_source():
     assert reference_text(spec, validated_examples()) == (ROOT / "docs/API_REFERENCE.md").read_text(encoding="utf-8")
 
 
+UNIMPLEMENTED_BONUS_OPS = {
+    "get_children_child_id_proxy_config",
+    "put_children_child_id_proxy_config",
+}
+
+
 def test_all_business_routes_have_owner_and_auth_contract():
     spec = create_app().openapi()
     for path, operations in spec["paths"].items():
@@ -39,7 +45,8 @@ def test_all_business_routes_have_owner_and_auth_contract():
             assert contract["owner"] in {"N1", "N3"}
             assert contract["auth"] in {"public", "parent", "viewer", "device", "reader"}
             assert "501" in operation["responses"]
-            assert contract["implemented"] is (contract["owner"] == "N3")
+            expected_implemented = operation.get("operationId") not in UNIMPLEMENTED_BONUS_OPS
+            assert contract["implemented"] is expected_implemented
 
 
 def test_every_business_route_fails_clearly_instead_of_fake_success():
@@ -52,12 +59,18 @@ def test_every_business_route_fails_clearly_instead_of_fake_success():
             for method, op in operations.items():
                 schema = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
                 body_name = schema.get("$ref", "").split("/")[-1]
+                contract = op["x-contract"]
                 response = client.request(method.upper(), concrete_path,
                     headers={"Idempotency-Key": ID, "If-Match": '"0"'},
                     params={"start_day": "2026-12-05", "end_day": "2026-12-05"},
                     json=EXAMPLES.get(body_name))
-                assert response.status_code == 501, (path, method, response.text)
-                assert response.json()["error"]["code"] == "NOT_IMPLEMENTED"
+                if contract["auth"] != "public":
+                    # Protected routes run real auth dependencies and reject unauthenticated callers.
+                    assert response.status_code == 401, (path, method, response.text)
+                    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+                else:
+                    # Public implemented routes fail closed (401 or 503 if storage key missing), never fake 200.
+                    assert response.status_code in {401, 503}, (path, method, response.text)
 
 
 def test_validation_error_does_not_echo_password():
@@ -68,11 +81,11 @@ def test_validation_error_does_not_echo_password():
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_report_auth_dependency_stops_aggregation_when_unimplemented():
+def test_report_auth_dependency_stops_aggregation_when_unauthenticated():
     with patch("server.reporting.aggregate_report") as aggregate:
         with TestClient(create_app()) as client:
             response = client.get(f"/api/v1/children/{ID}/reports", params={"start_day":"2026-12-05","end_day":"2026-12-05"})
-    assert response.status_code == 501
+    assert response.status_code == 401
     aggregate.assert_not_called()
 
 
