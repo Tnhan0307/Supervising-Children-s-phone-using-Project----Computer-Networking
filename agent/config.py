@@ -109,7 +109,7 @@ class AgentConfig:
         self.server_cert_sha256 = server_cert_sha256.strip().lower() if server_cert_sha256 is not None else None
         self.offline_expiry_days = offline_expiry_days
         self.enable_path_proxy = enable_path_proxy
-        self.policy_key_version = policy_key_version
+        self.policy_key_version = policy_key_version.strip() if isinstance(policy_key_version, str) else policy_key_version
         self.policy_hmac_key_hex = policy_hmac_key_hex.strip().lower() if policy_hmac_key_hex is not None else None
         self.data_dir = data_dir
         self.dns_bind_host = dns_bind_host
@@ -140,12 +140,25 @@ class AgentConfig:
         return self.data_dir / "dns_backup.json"
 
     def validate_safe_paths(self, *, require_pin: bool = False) -> None:
-        parsed = urlsplit(self.public_origin)
+        if (
+            not isinstance(self.public_origin, str)
+            or any(ch.isspace() or ord(ch) < 32 for ch in self.public_origin)
+            or "?" in self.public_origin
+            or "#" in self.public_origin
+        ):
+            raise ConfigError("OGK_PUBLIC_ORIGIN phải là origin HTTPS hợp lệ")
+        try:
+            parsed = urlsplit(self.public_origin)
+            port = parsed.port
+        except ValueError as exc:
+            raise ConfigError("OGK_PUBLIC_ORIGIN phải là origin HTTPS hợp lệ") from exc
         if (
             parsed.scheme != "https"
             or not parsed.netloc
-            or parsed.query
-            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+            or not parsed.hostname
+            or port == 0
             or parsed.path not in {"", "/"}
         ):
             raise ConfigError("OGK_PUBLIC_ORIGIN phải là origin HTTPS hợp lệ")
@@ -158,7 +171,7 @@ class AgentConfig:
         elif not re.fullmatch(r"[0-9a-f]{64}", self.server_cert_sha256):
             raise ConfigError("OGK_SERVER_CERT_SHA256 phải là SHA-256 hex thường 64 ký tự")
 
-        if isinstance(self.offline_expiry_days, bool) or not 1 <= self.offline_expiry_days <= 30:
+        if isinstance(self.offline_expiry_days, bool) or not isinstance(self.offline_expiry_days, int) or not 1 <= self.offline_expiry_days <= 30:
             raise ConfigError("OGK_OFFLINE_EXPIRY_DAYS phải trong khoảng 1..30")
         if not isinstance(self.enable_path_proxy, bool):
             raise ConfigError("OGK_ENABLE_PATH_PROXY phải là bool")
@@ -182,7 +195,7 @@ class AgentConfig:
             bind_ip = ipaddress.ip_address(self.dns_bind_host)
         except ValueError as exc:
             raise ConfigError("dns_bind_host không hợp lệ") from exc
-        if isinstance(self.dns_bind_port, bool) or not 0 <= self.dns_bind_port <= 65535:
+        if isinstance(self.dns_bind_port, bool) or not isinstance(self.dns_bind_port, int) or not 0 <= self.dns_bind_port <= 65535:
             raise ConfigError("dns_bind_port phải trong khoảng 0..65535")
         if not self.upstream_dns:
             raise ConfigError("upstream_dns không được rỗng")
@@ -197,7 +210,7 @@ class AgentConfig:
                 raise ConfigError(f"upstream DNS không được trỏ loopback/listener: {upstream}")
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None,*, require_pin: bool = False) -> "AgentConfig":
+    def from_env(cls, environ: Mapping[str, str] | None = None, *, require_pin: bool = False) -> "AgentConfig":
         """Nạp AgentConfig từ biến môi trường và kiểm tra an toàn."""
         env = os.environ if environ is None else environ
 

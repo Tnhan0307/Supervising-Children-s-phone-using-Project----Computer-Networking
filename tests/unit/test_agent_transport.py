@@ -1,7 +1,7 @@
 import asyncio
 import base64
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -22,6 +22,9 @@ from agent.transport import (
     HttpDeviceTransport,
     PinnedTLSContextFactory,
     TransportError,
+    _encode_ws_client_frame,
+    _parse_retry_after,
+    _read_ws_frame,
 )
 from shared.models import (
     ActivityReport, AuditPage, BatchReceipt, ChildRequest, ChildRequestInput,
@@ -342,6 +345,7 @@ def test_wss_receives_command_reauths_on_401_reconnects_after_pong_timeout_and_s
     cmd_obj = Command.model_validate(EXAMPLES["Command"])
     received: list[Command] = []
     handshakes: list[str] = []
+    ping_opcodes: list[int] = []
 
     async def scenario():
         ws_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -387,8 +391,9 @@ def test_wss_receives_command_reauths_on_401_reconnects_after_pong_timeout_and_s
                 if conn_num == 2:
                     writer.write(_encode_ws_server_frame(0x1, cmd_obj.model_dump_json().encode("utf-8")))
                     await writer.drain()
-                    await _read_ws_client_frame(reader)
-                    await asyncio.sleep(0.3)
+                    op, _ = await _read_ws_client_frame(reader)
+                    ping_opcodes.append(op)
+                    await asyncio.sleep(1.0)
                     return
 
                 writer.write(_encode_ws_server_frame(0x8, struct.pack("!H", 1000)))
@@ -432,9 +437,102 @@ def test_wss_receives_command_reauths_on_401_reconnects_after_pong_timeout_and_s
             t0 = time.monotonic()
             with pytest.raises(DeviceRevokedError):
                 await good_ws.run_forever(max_attempts=6)
-            assert time.monotonic() - t0 < 5.0
+            assert time.monotonic() - t0 < 0.8
+            assert ping_opcodes == [0x9]
             assert received == [cmd_obj]
             assert handshakes == ["Bearer old-tok", "Bearer fresh-tok", "Bearer fresh-tok", "Bearer fresh-tok"]
             assert good_tr.revoked is True
 
     asyncio.run(scenario())
+
+
+def test_refresh_tokens_expected_token_dedup_and_65536_ws_frame(tmp_path):
+    async def scenario():
+        cfg = _make_config(tmp_path, 8443, "a" * 64)
+        tr = HttpDeviceTransport(cfg, device_id=UUID(ID), access_token="tok-1", refresh_token="ref-1")
+        calls = 0
+
+        async def fake_unlocked(idempotency_key=None):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            tr.access_token = f"tok-{calls + 1}"
+            return DeviceCredentials.model_validate(EXAMPLES["DeviceCredentials"])
+
+        tr._refresh_tokens_unlocked = fake_unlocked
+        await asyncio.gather(
+            tr.refresh_tokens(expected_access_token="tok-1"),
+            tr.refresh_tokens(expected_access_token="tok-1"),
+        )
+        assert calls == 1 and tr.access_token == "tok-2"
+
+        tr.revoked = True
+        with pytest.raises(DeviceRevokedError):
+            await tr.refresh_tokens(expected_access_token="tok-2")
+
+        with pytest.raises(ValueError, match="125"):
+            _encode_ws_client_frame(0x9, b"p" * 126)
+
+        payload = b"x" * 65536
+        frame = _encode_ws_client_frame(0x1, payload)
+        assert (frame[1] & 0x7F) == 127
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        fin, opcode, decoded = await _read_ws_frame(reader)
+        assert fin is True and opcode == 0x1 and decoded == payload
+
+    asyncio.run(scenario())
+
+    cfg2 = _make_config(tmp_path / "cross_loop", 8443, "a" * 64)
+    tr2 = HttpDeviceTransport(cfg2, device_id=UUID(ID), access_token="tok-a", refresh_token="ref-a")
+
+    async def fake_ok(idempotency_key=None):
+        tr2.access_token = "tok-b"
+        return DeviceCredentials.model_validate(EXAMPLES["DeviceCredentials"])
+
+    tr2._refresh_tokens_unlocked = fake_ok
+    asyncio.run(tr2.refresh_tokens(expected_access_token="tok-a"))
+    asyncio.run(tr2.refresh_tokens(expected_access_token="tok-b"))
+    assert tr2.access_token == "tok-b"
+
+    assert _parse_retry_after("nan") is None and _parse_retry_after("inf") is None
+
+    async def batch3_checks():
+        with pytest.raises(ValueError) as pw_exc:
+            await tr2.revoke_device_as_parent(UUID(ID), "parent1", "MySecret9")
+        assert "MySecret9" not in str(pw_exc.value) and pw_exc.value.__cause__ is None
+
+        calls = {"n": 0}
+        ws_tr = HttpDeviceTransport(cfg2, device_id=UUID(ID), access_token="t1", refresh_token="r1")
+        ws = CommandWebSocketClient(ws_tr, UUID(ID), lambda _c: None, backoff_sec=(0.001,), jitter_fn=lambda: 0.0)
+
+        async def flaky_connect(_tok=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TransportError("big hdr", error_code="WS_HEADER_TOO_LARGE")
+            if calls["n"] == 2:
+                raise TransportError("401", status_code=401, error_code="UNAUTHORIZED")
+            raise DeviceRevokedError("revoked", status_code=410, error_code="DEVICE_REVOKED")
+
+        async def bad_refresh(expected_access_token=None):
+            DeviceCredentials.model_validate({})
+
+        ws._connect_and_handshake = flaky_connect
+        ws_tr.refresh_tokens = bad_refresh
+        with pytest.raises(DeviceRevokedError):
+            await ws.run_forever(max_attempts=4)
+        assert calls["n"] == 3
+
+        bad_reader = asyncio.StreamReader()
+        frag1 = struct.pack("!BBH", 0x01, 126, 40000) + (b"a" * 40000)
+        frag2 = struct.pack("!BBH", 0x80, 126, 30000) + (b"b" * 30000)
+        bad_reader.feed_data(frag1 + frag2)
+        bad_reader.feed_eof()
+        dummy_writer = type("_W", (), {"close": lambda self: None, "wait_closed": lambda self: asyncio.sleep(0)})()
+        ws_frag = CommandWebSocketClient(ws_tr, UUID(ID), lambda _c: None)
+        with pytest.raises(TransportError) as frag_exc:
+            await ws_frag._serve_connection(bad_reader, dummy_writer)
+        assert frag_exc.value.error_code == "WS_FRAME_TOO_LARGE"
+
+    asyncio.run(batch3_checks())

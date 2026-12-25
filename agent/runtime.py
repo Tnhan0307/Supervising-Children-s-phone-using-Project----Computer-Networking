@@ -1,14 +1,16 @@
 from datetime import datetime, timedelta, timezone
+import json
 import math
 from pathlib import Path
+import threading
 import time
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from agent.app_monitor import AppRuleEvaluator, ForegroundUsageTracker, normalize_exe_basename
+from agent.app_monitor import AppRuleEvaluator, ForegroundUsageTracker, _resolve_snapshot_name, normalize_exe_basename
 from agent.config import ProcessInspector, SessionMonitor, WorkstationLocker
-from agent.crypto import PolicyVerifier
-from agent.offline import LocalStateStore
+from agent.crypto import PolicyVerificationError, PolicyVerifier
+from agent.offline import LocalStateStore, StaleGenerationError
 from shared.models import (
     ActivityEvent,
     Command,
@@ -50,55 +52,61 @@ class TimeAnchorTracker:
         self.server_anchor_utc: datetime | None = None
         self.anchor_monotonic_sec: float | None = None
         self._last_estimated_utc: datetime | None = None
+        self._lock = threading.RLock()
         if server_anchor_utc is not None:
             self.restore_checkpoint(server_anchor_utc, anchor_monotonic_sec)
 
     def restore_checkpoint(self, server_anchor_utc: datetime, anchor_monotonic_sec: float | None = None) -> None:
-        anchor_utc = _ensure_utc(server_anchor_utc)
-        now_mono = float(self.clock.monotonic_sec())
-        if anchor_monotonic_sec is not None and now_mono >= anchor_monotonic_sec:
-            self.server_anchor_utc = anchor_utc
-            self.anchor_monotonic_sec = float(anchor_monotonic_sec)
-        else:
-            wall_now = _ensure_utc(self._wall_clock_fn())
-            self.server_anchor_utc = max(anchor_utc, wall_now)
-            self.anchor_monotonic_sec = now_mono
-        self._last_estimated_utc = self.server_anchor_utc
+        with self._lock:
+            anchor_utc = _ensure_utc(server_anchor_utc)
+            now_mono = float(self.clock.monotonic_sec())
+            if anchor_monotonic_sec is not None and now_mono >= anchor_monotonic_sec:
+                self.server_anchor_utc = anchor_utc
+                self.anchor_monotonic_sec = float(anchor_monotonic_sec)
+            else:
+                wall_now = _ensure_utc(self._wall_clock_fn())
+                self.server_anchor_utc = max(anchor_utc, wall_now)
+                self.anchor_monotonic_sec = now_mono
+            self._last_estimated_utc = self.server_anchor_utc
 
     def sync_server_time(self, server_time_utc: datetime) -> None:
-        srv = _ensure_utc(server_time_utc)
-        self.server_anchor_utc = srv
-        self.anchor_monotonic_sec = float(self.clock.monotonic_sec())
-        self._last_estimated_utc = srv
+        with self._lock:
+            srv = _ensure_utc(server_time_utc)
+            self.server_anchor_utc = srv
+            self.anchor_monotonic_sec = float(self.clock.monotonic_sec())
+            self._last_estimated_utc = srv
 
     def estimated_utc(self) -> datetime:
-        if self.server_anchor_utc is not None and self.anchor_monotonic_sec is not None:
-            elapsed = max(0.0, float(self.clock.monotonic_sec()) - self.anchor_monotonic_sec)
-            est = self.server_anchor_utc + timedelta(seconds=elapsed)
-        else:
-            est = _ensure_utc(self._wall_clock_fn())
-        if self._last_estimated_utc is not None and est < self._last_estimated_utc:
-            est = self._last_estimated_utc
-        self._last_estimated_utc = est
-        return est
+        with self._lock:
+            if self.server_anchor_utc is not None and self.anchor_monotonic_sec is not None:
+                elapsed = max(0.0, float(self.clock.monotonic_sec()) - self.anchor_monotonic_sec)
+                est = self.server_anchor_utc + timedelta(seconds=elapsed)
+            else:
+                est = _ensure_utc(self._wall_clock_fn())
+            if self._last_estimated_utc is not None and est < self._last_estimated_utc:
+                est = self._last_estimated_utc
+            self._last_estimated_utc = est
+            return est
 
     def detect_clock_tampering(self, threshold_sec: float = CLOCK_TAMPER_THRESHOLD_SEC) -> float | None:
-        if self.server_anchor_utc is None:
-            return None
-        wall = _ensure_utc(self._wall_clock_fn())
-        drift = abs((wall - self.estimated_utc()).total_seconds())
-        return drift if drift > threshold_sec else None
+        with self._lock:
+            if self.server_anchor_utc is None:
+                return None
+            wall = _ensure_utc(self._wall_clock_fn())
+            drift = abs((wall - self.estimated_utc()).total_seconds())
+            return drift if drift > threshold_sec else None
 
     def current_local_day(self, timezone_name: str) -> str:
         return self.estimated_utc().astimezone(ZoneInfo(timezone_name)).date().isoformat()
 
     def checkpoint_fields(self) -> dict:
-        if self.server_anchor_utc is None:
-            return {"server_anchor_utc": None, "anchor_monotonic_sec": None}
-        return {
-            "server_anchor_utc": self.estimated_utc().replace(microsecond=0),
-            "anchor_monotonic_sec": float(self.clock.monotonic_sec()),
-        }
+        with self._lock:
+            if self.server_anchor_utc is None:
+                return {"server_anchor_utc": None, "anchor_monotonic_sec": None}
+            return {
+                "server_anchor_utc": self.estimated_utc().replace(microsecond=0),
+                "anchor_monotonic_sec": float(self.clock.monotonic_sec()),
+            }
 
 class ScheduleEvaluator:
     """Đánh giá lịch tuần 7x48 và ngày thường/cuối tuần theo múi giờ."""
@@ -126,6 +134,7 @@ class QuotaTracker:
         self._grace_deadline_mono: float | None = None
         self._last_remaining_sec = 0
         self._expired_offline = False
+        self._last_schedule_allowed = True
         self._schedule = ScheduleEvaluator()
 
     def advance(self, monotonic_sec: float, utc_now: datetime, policy: Policy,
@@ -171,8 +180,10 @@ class QuotaTracker:
         restoring = self._last_monotonic_sec is None and self.used_today_sec > 0
         delta = 0.0 if self._last_monotonic_sec is None else monotonic_sec - self._last_monotonic_sec
         self._last_monotonic_sec = monotonic_sec
-        if not is_locked and idle_sec < IDLE_THRESHOLD_SEC:
+        schedule_allowed = self._schedule.is_allowed(policy.schedule, now_utc)
+        if not is_locked and self._last_schedule_allowed and idle_sec < IDLE_THRESHOLD_SEC:
             self.used_today_sec += delta
+        self._last_schedule_allowed = schedule_allowed
 
         base_quota = policy.quota.weekend_sec if self._schedule.is_weekend(local_dt) else policy.quota.weekday_sec
         total_budget = base_quota + extra_allowance_sec
@@ -191,7 +202,6 @@ class QuotaTracker:
                     newly_due.append(mark)
         self._pending_warnings = newly_due
 
-        schedule_allowed = self._schedule.is_allowed(policy.schedule, now_utc)
         if remaining > 0:
             self._grace_deadline_mono = None
         elif self._grace_deadline_mono is None:
@@ -293,6 +303,8 @@ class AppGroupBudgetTracker:
                 reason = raw_reason.strip() or f"Đã hết hạn mức nhóm ứng dụng '{group_key}' hôm nay"
             else:
                 raise ValueError(f"reason của nhóm '{group_key}' phải là str hoặc None")
+            if len(reason) > 240:
+                raise ValueError(f"reason của nhóm '{group_key}' vượt quá 240 ký tự")
             raw_set_by = cfg.get("set_by")
             if raw_set_by is None or isinstance(raw_set_by, UUID):
                 set_by: UUID | None = raw_set_by
@@ -434,9 +446,10 @@ class AgentRuntime:
         self._last_reason: str | None = None
         self._last_set_by: UUID | None = None
         self._last_clock_drift_sec: float | None = None
+        self._last_clock_log_mono: float | None = None
         self._in_memory_purge_gen = 0
         self._in_memory_commands: dict[tuple[UUID, UUID], dict] = {}
-        self._in_memory_allowance: dict[tuple[UUID, UUID], int] = {}
+        self._in_memory_allowance: dict[tuple[UUID, UUID], tuple[int, str | None, datetime]] = {}
 
         self.time_tracker = TimeAnchorTracker(clock, wall_clock_fn=wall_clock_fn)
         self.quota_tracker = QuotaTracker()
@@ -449,13 +462,29 @@ class AgentRuntime:
     def _restore_from_store(self) -> None:
         if self.store is None:
             return
-        active = self.store.load_active_policy()
+        try:
+            active = self.store.load_active_policy()
+        except ValueError:
+            active = None
         if active is not None:
-            self.policy = active.payload
-            if self.device_id is None:
-                self.device_id = active.payload.device_id
-            if self.child_id is None:
-                self.child_id = active.payload.child_id
+            if self.verifier is not None:
+                try:
+                    verified = self.verifier.verify(
+                        active,
+                        self.device_id or active.payload.device_id,
+                        self.child_id or active.payload.child_id,
+                        check_time=False,
+                    )
+                except (PolicyVerificationError, ValueError):
+                    verified = None
+            else:
+                verified = active.payload
+            if verified is not None:
+                self.policy = verified
+                if self.device_id is None:
+                    self.device_id = verified.device_id
+                if self.child_id is None:
+                    self.child_id = verified.child_id
         cp = self.store.load_runtime_checkpoint()
         rebooted = cp["anchor_monotonic_sec"] is not None and float(self.clock.monotonic_sec()) < cp["anchor_monotonic_sec"]
         if cp["server_anchor_utc"] is not None:
@@ -463,13 +492,19 @@ class AgentRuntime:
         self.quota_tracker = QuotaTracker(used_today_sec=cp["used_today_sec"], local_day=cp["local_day"])
 
         if rebooted and cp["active_app_name"]:
-            old_tracker = ForegroundUsageTracker(cp["active_app_name"], cp["active_app_started_utc"])
-            if self.policy is not None and cp["server_anchor_utc"] is not None:
-                self._enqueue_events(old_tracker.flush_active_segment(cp["server_anchor_utc"], self.policy))
+            try:
+                old_tracker = ForegroundUsageTracker(cp["active_app_name"], cp["active_app_started_utc"])
+                if self.policy is not None and cp["server_anchor_utc"] is not None:
+                    self._enqueue_events(old_tracker.flush_active_segment(cp["server_anchor_utc"], self.policy))
+            except ValueError:
+                pass
             self.usage_tracker = ForegroundUsageTracker()
             self._save_checkpoint()
         else:
-            self.usage_tracker = ForegroundUsageTracker(cp["active_app_name"], cp["active_app_started_utc"])
+            try:
+                self.usage_tracker = ForegroundUsageTracker(cp["active_app_name"], cp["active_app_started_utc"])
+            except ValueError:
+                self.usage_tracker = ForegroundUsageTracker()
 
         if self.device_id is not None:
             self._manual_locked = self.store.get_latest_lock_state(self.device_id)
@@ -477,13 +512,35 @@ class AgentRuntime:
     def _current_purge_generation(self) -> int:
         return self.store.get_purge_generation() if self.store is not None else self._in_memory_purge_gen
 
-    def _current_allowance_sec(self) -> int:
+    def _resolve_local_day(self, utc_now: datetime | None = None) -> str | None:
+        if self.policy is not None:
+            now_utc = _ensure_utc(utc_now or self.time_tracker.estimated_utc())
+            day_str = now_utc.astimezone(ZoneInfo(self.policy.schedule.timezone)).date().isoformat()
+            if self.quota_tracker.local_day is not None and day_str < self.quota_tracker.local_day:
+                return self.quota_tracker.local_day
+            return day_str
+        return self.quota_tracker.local_day
+
+    def _current_allowance_sec(self, utc_now: datetime | None = None) -> int:
         did = self.device_id or (self.policy.device_id if self.policy else None)
         if did is None:
             return 0
+        target_day = self._resolve_local_day(utc_now)
         if self.store is not None:
-            return self.store.sum_allowance_sec(did, self.quota_tracker.local_day)
-        return sum(sec for (d, _), sec in self._in_memory_allowance.items() if d == did)
+            return self.store.sum_allowance_sec(did, target_day)
+        return sum(
+            sec for (d, _), (sec, day, _granted) in self._in_memory_allowance.items()
+            if d == did and (target_day is None or day == target_day)
+        )
+
+    def _bind_pending_allowance_days(self, policy: Policy) -> None:
+        tz = ZoneInfo(policy.schedule.timezone)
+        did = self.device_id or policy.device_id
+        if self.store is not None and did is not None:
+            self.store.bind_pending_allowance_days(did, policy.schedule.timezone)
+        for key, (sec, day, granted_utc) in list(self._in_memory_allowance.items()):
+            if day is None:
+                self._in_memory_allowance[key] = (sec, granted_utc.astimezone(tz).date().isoformat(), granted_utc)
 
     def _enqueue_events(self, events: list[ActivityEvent]) -> None:
         if self.store is None or not events:
@@ -536,6 +593,8 @@ class AgentRuntime:
 
     def _execute_desired_state(self, kind: CommandKind, command_id: UUID, purge_generation: int, now_utc: datetime) -> None:
         if kind == CommandKind.LOCK:
+            if self._enforcement_active:
+                self._lock_os_if_needed()
             self._manual_locked = True
             self._last_reason = "Phụ huynh khóa thiết bị từ xa"
             self._last_set_by = None
@@ -544,7 +603,6 @@ class AgentRuntime:
                 if self.policy is not None:
                     self._enqueue_events(self.usage_tracker.flush_active_segment(now_utc, self.policy))
                     self._enqueue_events(self._make_system_event(now_utc, EventType.LOCKED))
-                self._lock_os_if_needed()
             return
 
         if kind == CommandKind.UNLOCK:
@@ -565,22 +623,26 @@ class AgentRuntime:
             return
 
         if kind == CommandKind.PURGE:
+            old_gen = self._current_purge_generation()
             if self.store is not None:
                 self.store.execute_purge_generation(purge_generation, deletion_id=command_id)
-            else:
+            elif purge_generation > old_gen:
                 self._in_memory_purge_gen = max(self._in_memory_purge_gen, purge_generation)
                 self._in_memory_allowance.clear()
                 self._in_memory_commands = {
                     k: v for k, v in self._in_memory_commands.items()
                     if v.get("purge_generation", 0) >= self._in_memory_purge_gen
                 }
-            self.policy = None
-            self._manual_locked = False
-            self._last_reason = None
-            self._last_set_by = None
-            self.quota_tracker = QuotaTracker()
-            self.group_budget_tracker.reset()
-            self.usage_tracker = ForegroundUsageTracker()
+            if purge_generation > old_gen:
+                self.policy = None
+                self._manual_locked = False
+                if self.agent_state == "locked":
+                    self.agent_state = "ready"
+                self._last_reason = None
+                self._last_set_by = None
+                self.quota_tracker = QuotaTracker()
+                self.group_budget_tracker.reset()
+                self.usage_tracker = ForegroundUsageTracker()
 
     def set_app_group_budgets(self, group_budgets: dict | None) -> None:
         self.group_budget_tracker.configure(group_budgets)
@@ -594,30 +656,38 @@ class AgentRuntime:
             self.device_id = policy.device_id
         if self.child_id is None:
             self.child_id = policy.child_id
+        self._bind_pending_allowance_days(policy)
         now_utc = self.time_tracker.estimated_utc()
         if self.tray_visible and self.agent_state in ("ready", "locked") and not self.quota_tracker.is_expired_offline(now_utc, policy):
             was_active = self._enforcement_active
             self._enforcement_active = True
-            if not was_active and not self._manual_locked:
-                self._last_reason = None
+            if not was_active:
+                self._last_reason = "Phụ huynh khóa thiết bị từ xa" if self._manual_locked else None
                 self._last_set_by = None
         self._notify_policy(policy)
 
-    def apply_signed_policy(self, signed_policy: SignedPolicy, now_utc: datetime | None = None) -> Policy:
+    def apply_signed_policy(self, signed_policy: SignedPolicy, now_utc: datetime | None = None,
+                            purge_generation: int | None = None) -> Policy:
         if self.verifier is None:
             raise ValueError("Chưa cấu hình PolicyVerifier cho AgentRuntime")
         dev_id = self.device_id or signed_policy.payload.device_id
         cid = self.child_id or signed_policy.payload.child_id
         check_now = now_utc or self.time_tracker.estimated_utc()
         if self.store is not None:
-            verified = self.store.store_verified_policy(signed_policy, self.verifier, dev_id, cid, now_utc=check_now)
+            verified = self.store.store_verified_policy(
+                signed_policy, self.verifier, dev_id, cid, now_utc=check_now, purge_generation=purge_generation,
+            )
         else:
+            if purge_generation is not None and purge_generation != self._in_memory_purge_gen:
+                raise StaleGenerationError("Policy thuộc generation cũ đã bị hủy bởi purge")
             current = self.policy
             verified = self.verifier.verify(signed_policy, dev_id, cid, current_policy=current, now_utc=check_now)
         self.apply_policy(verified)
         return verified
 
     def record_ui_presence(self, visible: bool) -> None:
+        if self.agent_state == "stopping":
+            return
         self.tray_visible = bool(visible)
         if not self.tray_visible:
             self.stop_when_ui_unavailable()
@@ -669,9 +739,7 @@ class AgentRuntime:
         if invalid_gen:
             return CommandAck(command_id=command.command_id, status="rejected", error_code="STALE_GENERATION")
 
-        local_day = self.quota_tracker.local_day or (
-            self.time_tracker.current_local_day(self.policy.schedule.timezone) if self.policy is not None else now_utc.date().isoformat()
-        )
+        local_day = self._resolve_local_day(now_utc)
         desired_state = {
             CommandKind.LOCK: "locked",
             CommandKind.UNLOCK: "unlocked",
@@ -681,8 +749,7 @@ class AgentRuntime:
 
         if now_utc >= command.expires_at:
             if self.store is not None:
-                self.store.record_command_intent(command, desired_state=desired_state, local_day=local_day)
-                self.store.mark_command_result(command.device_id, command.command_id, "rejected", error_code="COMMAND_EXPIRED", acked=False)
+                self.store.record_command_rejected(command, error_code="COMMAND_EXPIRED", desired_state=desired_state, acked=False)
             else:
                 self._in_memory_commands[key] = {
                     "status": "rejected",
@@ -693,7 +760,9 @@ class AgentRuntime:
             return CommandAck(command_id=command.command_id, status="rejected", error_code="COMMAND_EXPIRED")
 
         if self.store is not None:
-            rec, created = self.store.record_command_intent(command, desired_state=desired_state, local_day=local_day)
+            rec, created = self.store.record_command_intent(
+                command, desired_state=desired_state, local_day=local_day, granted_at=now_utc,
+            )
             if not created and rec["status"] == "applied":
                 return CommandAck(command_id=command.command_id, status="already_applied", applied_at=rec["applied_at"])
         else:
@@ -704,7 +773,7 @@ class AgentRuntime:
                 "purge_generation": command.purge_generation,
             }
             if command.kind == CommandKind.ADD_TIME and command.additional_sec is not None:
-                self._in_memory_allowance.setdefault(key, command.additional_sec)
+                self._in_memory_allowance.setdefault(key, (command.additional_sec, local_day, now_utc))
 
         try:
             self._execute_desired_state(command.kind, command.command_id, command.purge_generation, now_utc)
@@ -741,25 +810,129 @@ class AgentRuntime:
             return []
         now_utc = self.time_tracker.estimated_utc().replace(microsecond=0)
         acks: list[CommandAck] = []
-        had_pending = False
-        for rec in self.store.list_unacked_commands(self.device_id):
+        had_non_purge_pending = False
+        records = self.store.list_unacked_commands(self.device_id)
+        records.sort(
+            key=lambda r: (0, -r["purge_generation"]) if (r["status"] == "pending" and r["kind"] == CommandKind.PURGE) else (1, 0)
+        )
+        for rec in records:
+            if rec["purge_generation"] < self._current_purge_generation():
+                continue
             if rec["status"] == "applied":
                 acks.append(CommandAck(command_id=rec["command_id"], status="applied", applied_at=rec["applied_at"]))
                 continue
             if rec["status"] in ("rejected", "failed"):
                 acks.append(CommandAck(command_id=rec["command_id"], status=rec["status"], error_code=rec["error_code"]))
                 continue
-            had_pending = True
+            if self.store.get_command_record(rec["device_id"], rec["command_id"]) is None:
+                continue
+            if rec["kind"] != CommandKind.PURGE:
+                had_non_purge_pending = True
             try:
                 self._execute_desired_state(rec["kind"], rec["command_id"], rec["purge_generation"], now_utc)
                 done = self.store.mark_command_result(rec["device_id"], rec["command_id"], "applied", applied_at=now_utc)
                 acks.append(CommandAck(command_id=done["command_id"], status="applied", applied_at=done["applied_at"]))
             except Exception:
-                self.store.mark_command_result(rec["device_id"], rec["command_id"], "failed", error_code="EXECUTION_FAILED")
+                if self.store.get_command_record(rec["device_id"], rec["command_id"]) is not None:
+                    self.store.mark_command_result(rec["device_id"], rec["command_id"], "failed", error_code="EXECUTION_FAILED")
                 acks.append(CommandAck(command_id=rec["command_id"], status="failed", error_code="EXECUTION_FAILED"))
-        if had_pending:
+        if had_non_purge_pending:
             self._save_checkpoint()
         return acks
+
+    def _record_clock_tamper_log(self, drift_sec: float, now_mono: float) -> None:
+        if self.store is None:
+            return
+        if self._last_clock_log_mono is not None and (now_mono - self._last_clock_log_mono) < 300.0:
+            return
+        parent = self.store.db_path.parent
+        log_path = parent / "audit_local.log"
+        entry = {
+            "ts": self.time_tracker.estimated_utc().replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "action": "clock_tamper",
+            "detail": f"Phát hiện lệch đồng hồ hệ thống {drift_sec:.0f}s",
+        }
+        try:
+            if not parent.exists():
+                return
+            self._last_clock_log_mono = now_mono
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _scan_and_enforce_apps(self, now_mono: float, now_utc: datetime, is_locked: bool,
+                               idle_sec: float, events: list[ActivityEvent]) -> None:
+        if self.process_inspector is None or is_locked or idle_sec >= IDLE_THRESHOLD_SEC:
+            if self.group_budget_tracker.has_groups():
+                self.group_budget_tracker.advance_group(
+                    now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=is_locked, idle_sec=idle_sec,
+                )
+            if is_locked or idle_sec >= IDLE_THRESHOLD_SEC:
+                events.extend(self.usage_tracker.on_idle_or_lock(now_utc, self.policy))
+            return
+
+        fg = self.process_inspector.get_foreground_process()
+        if self.group_budget_tracker.has_groups():
+            fg_group = None
+            if fg is not None:
+                fg_hash = self.app_evaluator.resolve_sha256(fg) if self.group_budget_tracker.uses_sha256() else None
+                fg_group = self.group_budget_tracker.resolve_group(
+                    process_name=_resolve_snapshot_name(fg), executable_sha256=fg_hash,
+                )
+            self.group_budget_tracker.advance_group(
+                now_mono, now_utc, self.policy.schedule.timezone, fg_group, is_locked=False, idle_sec=idle_sec,
+            )
+
+        try:
+            running = self.process_inspector.list_running_processes()
+        except NotImplementedError:
+            running = [fg] if fg is not None else []
+        seen_pids: set[int] = set()
+        candidates = []
+        for snap in ([fg] if fg is not None else []) + list(running):
+            if snap.pid not in seen_pids:
+                seen_pids.add(snap.pid)
+                candidates.append(snap)
+
+        fg_blocked = False
+        for snap in candidates:
+            blocked_rule = self.app_evaluator.evaluate(snap, self.policy.app_rules)
+            if blocked_rule is not None:
+                self._terminate_and_record_block(snap, now_utc, events, blocked_rule.reason, blocked_rule.set_by, blocked_rule.process_name)
+                if fg is not None and snap.pid == fg.pid:
+                    fg_blocked = True
+                continue
+            if not self.group_budget_tracker.has_groups():
+                continue
+            snap_hash = self.app_evaluator.resolve_sha256(snap) if self.group_budget_tracker.uses_sha256() else None
+            group_res = self.group_budget_tracker.evaluate_group_limit(
+                process_name=_resolve_snapshot_name(snap), executable_sha256=snap_hash,
+            )
+            if group_res is not None and group_res["exceeded"]:
+                self._terminate_and_record_block(snap, now_utc, events, group_res["reason"], group_res["set_by"])
+                if fg is not None and snap.pid == fg.pid:
+                    fg_blocked = True
+
+        if fg_blocked:
+            events.extend(self.usage_tracker.flush_active_segment(now_utc, self.policy))
+        else:
+            events.extend(self.usage_tracker.on_sample(fg, now_utc, self.policy))
+
+    def _terminate_and_record_block(self, snap, now_utc: datetime, events: list[ActivityEvent],
+                                    reason: str | None, set_by: UUID | None, fallback_subject: str | None = None) -> None:
+        try:
+            self.process_inspector.terminate_process(snap.pid)
+        except OSError:
+            pass
+        try:
+            events.append(self.usage_tracker.build_blocked_app_event(
+                snap, now_utc, self.policy, fallback_subject=fallback_subject,
+            ))
+        except ValueError:
+            pass
+        self._last_reason = reason
+        self._last_set_by = set_by
 
     def tick(self) -> dict:
         """Thực hiện 1 nhịp giám sát: watchdog UI, quota, lịch, quét app và lưu checkpoint."""
@@ -775,14 +948,19 @@ class AgentRuntime:
             return {"agent_state": self.agent_state, "enforced": False}
 
         self._last_clock_drift_sec = self.time_tracker.detect_clock_tampering()
+        if self._last_clock_drift_sec is not None:
+            self._record_clock_tamper_log(self._last_clock_drift_sec, now_mono)
         if self.policy is None:
             return {"agent_state": self.agent_state, "enforced": False}
 
         now_utc = self.time_tracker.estimated_utc().replace(microsecond=0)
         is_locked = self.session_monitor.is_session_locked() if self.session_monitor is not None else False
         idle_sec = self.session_monitor.get_idle_seconds() if self.session_monitor is not None else 0.0
-        extra_sec = self._current_allowance_sec()
-        q_state = self.quota_tracker.advance(now_mono, now_utc, self.policy, is_locked=is_locked, idle_sec=idle_sec, extra_allowance_sec=extra_sec)
+        extra_sec = self._current_allowance_sec(now_utc)
+        q_state = self.quota_tracker.advance(
+            now_mono, now_utc, self.policy, is_locked=(is_locked or self._manual_locked),
+            idle_sec=idle_sec, extra_allowance_sec=extra_sec,
+        )
 
         if q_state["expired_offline"]:
             if self.group_budget_tracker.has_groups():
@@ -824,83 +1002,19 @@ class AgentRuntime:
                 self._last_set_by = None
             if not was_locked:
                 events.extend(self._make_system_event(now_utc, EventType.LOCKED))
+            self._enqueue_events(events)
+            self._save_checkpoint()
             self._lock_os_if_needed()
-        else:
-            self.agent_state = "ready"
-            if was_locked:
-                self._last_reason = None
-                self._last_set_by = None
-            if q_state["in_grace"]:
-                self._last_reason = "Hết giờ sử dụng — còn 60 giây ân hạn để lưu bài"
-                self._last_set_by = None
-            if self.process_inspector is not None and not is_locked and idle_sec < IDLE_THRESHOLD_SEC:
-                fg = self.process_inspector.get_foreground_process()
-                if self.group_budget_tracker.has_groups():
-                    fg_group = None
-                    if fg is not None:
-                        fg_hash = self.app_evaluator.resolve_sha256(fg) if self.group_budget_tracker.uses_sha256() else None
-                        fg_group = self.group_budget_tracker.resolve_group(
-                            process_name=fg.process_name or fg.executable_path,
-                            executable_sha256=fg_hash,
-                        )
-                    self.group_budget_tracker.advance_group(
-                        now_mono, now_utc, self.policy.schedule.timezone, fg_group, is_locked=False, idle_sec=idle_sec,
-                    )
-                try:
-                    running = self.process_inspector.list_running_processes()
-                except NotImplementedError:
-                    running = [fg] if fg is not None else []
-                seen_pids: set[int] = set()
-                candidates = []
-                for snap in ([fg] if fg is not None else []) + list(running):
-                    if snap.pid not in seen_pids:
-                        seen_pids.add(snap.pid)
-                        candidates.append(snap)
-                fg_blocked = False
-                for snap in candidates:
-                    blocked_rule = self.app_evaluator.evaluate(snap, self.policy.app_rules)
-                    if blocked_rule is not None:
-                        try:
-                            self.process_inspector.terminate_process(snap.pid)
-                        except OSError:
-                            pass
-                        events.append(self.usage_tracker.build_blocked_app_event(snap, now_utc, self.policy))
-                        self._last_reason = blocked_rule.reason
-                        self._last_set_by = blocked_rule.set_by
-                        if fg is not None and snap.pid == fg.pid:
-                            fg_blocked = True
-                        continue
-                    if self.group_budget_tracker.has_groups():
-                        snap_hash = self.app_evaluator.resolve_sha256(snap) if self.group_budget_tracker.uses_sha256() else None
-                        group_res = self.group_budget_tracker.evaluate_group_limit(
-                            process_name=snap.process_name or snap.executable_path,
-                            executable_sha256=snap_hash,
-                        )
-                        if group_res is not None and group_res["exceeded"]:
-                            try:
-                                self.process_inspector.terminate_process(snap.pid)
-                            except OSError:
-                                pass
-                            events.append(self.usage_tracker.build_blocked_app_event(snap, now_utc, self.policy))
-                            self._last_reason = group_res["reason"]
-                            self._last_set_by = group_res["set_by"]
-                            if fg is not None and snap.pid == fg.pid:
-                                fg_blocked = True
-                if fg_blocked:
-                    events.extend(self.usage_tracker.flush_active_segment(now_utc, self.policy))
-                else:
-                    events.extend(self.usage_tracker.on_sample(fg, now_utc, self.policy))
-            elif is_locked or idle_sec >= IDLE_THRESHOLD_SEC:
-                if self.group_budget_tracker.has_groups():
-                    self.group_budget_tracker.advance_group(
-                        now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=is_locked, idle_sec=idle_sec,
-                    )
-                events.extend(self.usage_tracker.on_idle_or_lock(now_utc, self.policy))
-            elif self.group_budget_tracker.has_groups():
-                self.group_budget_tracker.advance_group(
-                    now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=False, idle_sec=idle_sec,
-                )
+            return {"agent_state": self.agent_state, "enforced": self._enforcement_active, "quota": q_state, "events_count": len(events)}
 
+        self.agent_state = "ready"
+        if was_locked:
+            self._last_reason = None
+            self._last_set_by = None
+        if q_state["in_grace"]:
+            self._last_reason = "Hết giờ sử dụng — còn 60 giây ân hạn để lưu bài"
+            self._last_set_by = None
+        self._scan_and_enforce_apps(now_mono, now_utc, is_locked, idle_sec, events)
         self._enqueue_events(events)
         self._save_checkpoint()
         return {"agent_state": self.agent_state, "enforced": self._enforcement_active, "quota": q_state, "events_count": len(events)}
@@ -908,10 +1022,11 @@ class AgentRuntime:
     def get_tray_status(self) -> TrayStatus:
         policy = self.policy
         if policy is not None:
+            now_utc = self.time_tracker.estimated_utc()
             remaining = self.quota_tracker.compute_remaining(
-                self.time_tracker.estimated_utc(),
+                now_utc,
                 policy,
-                extra_allowance_sec=self._current_allowance_sec(),
+                extra_allowance_sec=self._current_allowance_sec(now_utc),
             )
         else:
             remaining = self.quota_tracker.remaining_sec()

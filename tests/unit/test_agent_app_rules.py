@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -14,7 +15,9 @@ from agent.app_monitor import (
 )
 from agent.config import ProcessSnapshot
 from agent.offline import LocalStateStore
+from agent.runtime import AgentRuntime
 from shared.models import ActivityEvent, AppRule, EventType, Policy
+from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES, ID
 
 def _make_policy(rules: list[AppRule] | None = None) -> Policy:
@@ -156,3 +159,34 @@ def test_blocked_app_event_and_sqlite_checkpoint_recovery(tmp_path):
     assert flushed[0].type == EventType.APP_STOP
     assert flushed[0].subject == "subway.exe"
     assert flushed[0].duration_sec == 90
+
+
+def test_sha256_match_on_non_exe_does_not_crash_tick(tmp_path):
+    store = LocalStateStore(tmp_path / "nonexe.db")
+    store.init_schema()
+    h_rule, h_grp = "a" * 64, "b" * 64
+    rule = AppRule(process_name="blocked.exe", executable_sha256=h_rule, action="block", reason="Cấm", set_by=UUID(ID))
+    policy = _make_policy([rule])
+    snaps = [
+        ProcessSnapshot(10, "evil.scr", None, executable_sha256=h_rule),
+        ProcessSnapshot(20, "trick.com", None, executable_sha256=h_grp),
+    ]
+    killed: list[int] = []
+    inspector = SimpleNamespace(
+        get_foreground_process=lambda: snaps[0],
+        list_running_processes=lambda: snaps,
+        terminate_process=lambda pid: killed.append(pid),
+    )
+    rt = AgentRuntime(
+        FakeClock(), FakeTransport(), store=store, process_inspector=inspector,
+        app_group_budgets={"games": {"limit_sec": 0, "sha256": [h_grp]}},
+    )
+    rt.time_tracker.sync_server_time(datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc))
+    rt.apply_policy(policy)
+    rt.record_ui_presence(True)
+    rt.tick()
+
+    assert killed == [10, 20]
+    batch = store.dequeue_pending_batch(limit=10)
+    assert batch is not None
+    assert any(i.event.type == EventType.BLOCKED_APP and i.event.subject == "blocked.exe" for i in batch.items)

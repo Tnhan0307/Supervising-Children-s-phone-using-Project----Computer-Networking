@@ -6,6 +6,7 @@ import http.client
 from http.cookies import SimpleCookie
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -86,6 +87,8 @@ def _parse_retry_after(raw: str | None) -> float | None:
         value = float(raw.strip())
     except ValueError:
         return None
+    if not math.isfinite(value):
+        return None
     return max(0.0, min(value, 60.0))
 
 def _extract_cookie(raw_set_cookie: str | None, name: str = "ogk_session") -> str | None:
@@ -110,7 +113,7 @@ class HttpDeviceTransport:
                  device_id: UUID | None = None, timeout_sec: float = HTTP_TIMEOUT_SEC,
                  backoff_sec: tuple[float, ...] = BACKOFF_SCHEDULE_SEC,
                  jitter_fn=None, sleep_fn=None, require_pin: bool = True) -> None:
-        if isinstance(timeout_sec, bool) or timeout_sec <= 0:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0:
             raise ValueError("timeout_sec phải lớn hơn 0")
         parsed = urlsplit(config.public_origin)
         if parsed.scheme != "https" or not parsed.hostname:
@@ -132,6 +135,7 @@ class HttpDeviceTransport:
         self.revoked = False
         self.token_expires_mono: float | None = None
         self._refresh_lock: asyncio.Lock | None = None
+        self._refresh_lock_loop: asyncio.AbstractEventLoop | None = None
 
         if self.store is not None and self.secret_box is not None:
             if self.access_token is None:
@@ -178,8 +182,10 @@ class HttpDeviceTransport:
                 self.store.save_encrypted_secret("hmac_key", hmac_key.strip(), self.secret_box)
 
     def _get_refresh_lock(self) -> asyncio.Lock:
-        if self._refresh_lock is None:
+        running = asyncio.get_running_loop()
+        if self._refresh_lock is None or self._refresh_lock_loop is not running:
             self._refresh_lock = asyncio.Lock()
+            self._refresh_lock_loop = running
         return self._refresh_lock
 
     async def _refresh_if_needed(self, expected_access_token: str | None = None, only_if_expiring: bool = False) -> None:
@@ -334,8 +340,14 @@ class HttpDeviceTransport:
         self._persist_credentials(raw_data, creds)
         return creds
 
-    async def refresh_tokens(self, idempotency_key: UUID | str | None = None) -> DeviceCredentials:
+    async def refresh_tokens(self, idempotency_key: UUID | str | None = None,
+                             expected_access_token: str | None = None) -> DeviceCredentials | None:
         async with self._get_refresh_lock():
+            if expected_access_token is not None:
+                if self.revoked:
+                    raise DeviceRevokedError("Thiết bị đã bị thu hồi", status_code=410, error_code="DEVICE_REVOKED")
+                if self.access_token != expected_access_token:
+                    return None
             return await self._refresh_tokens_unlocked(idempotency_key=idempotency_key)
 
     async def get_device(self, device_id: UUID) -> Device:
@@ -408,10 +420,17 @@ class HttpDeviceTransport:
 
     async def revoke_device_as_parent(self, device_id: UUID, username: str, password: str,
                                       idempotency_key: UUID | str | None = None) -> Done:
+        if (
+            not isinstance(username, str)
+            or not isinstance(password, str)
+            or not 1 <= len(username.strip()) <= 64
+            or not 10 <= len(password) <= 1024
+        ):
+            raise ValueError("Tài khoản hoặc mật khẩu phụ huynh không hợp lệ")
         try:
             login_in = LoginInput(username=username.strip(), password=password)
-        except ValidationError as exc:
-            raise ValueError("Tài khoản hoặc mật khẩu phụ huynh không hợp lệ") from exc
+        except ValidationError:
+            raise ValueError("Tài khoản hoặc mật khẩu phụ huynh không hợp lệ") from None
 
         login_body = json.dumps({
             "schema_version": "1.0",
@@ -452,6 +471,8 @@ class HttpDeviceTransport:
                 pass
 
 def _encode_ws_client_frame(opcode: int, payload: bytes) -> bytes:
+    if (opcode & 0x08) and len(payload) > 125:
+        raise ValueError("Khung điều khiển WS vượt quá 125 byte")
     if len(payload) > 65536:
         raise ValueError("WS frame vượt quá 64 KiB")
     first = 0x80 | (opcode & 0x0F)
@@ -459,8 +480,10 @@ def _encode_ws_client_frame(opcode: int, payload: bytes) -> bytes:
     length = len(payload)
     if length < 126:
         header = struct.pack("!BB", first, 0x80 | length)
-    else:
+    elif length <= 65535:
         header = struct.pack("!BBH", first, 0x80 | 126, length)
+    else:
+        header = struct.pack("!BBQ", first, 0x80 | 127, length)
     masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
     return header + mask_key + masked
 
@@ -489,6 +512,11 @@ class CommandWebSocketClient:
                  pong_timeout_sec: float = WS_PONG_TIMEOUT_SEC,
                  backoff_sec: tuple[float, ...] = BACKOFF_SCHEDULE_SEC,
                  jitter_fn=None, sleep_fn=None) -> None:
+        for name, val in (("ping_interval_sec", ping_interval_sec), ("pong_timeout_sec", pong_timeout_sec)):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{name} phải lớn hơn 0")
+        if not backoff_sec:
+            raise ValueError("backoff_sec không được rỗng")
         self.transport = transport
         self.device_id = device_id
         self.on_command = on_command
@@ -505,10 +533,11 @@ class CommandWebSocketClient:
         if self._writer is not None:
             self._writer.close()
 
-    async def _connect_and_handshake(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def _connect_and_handshake(self, access_token: str | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if self.transport.revoked:
             raise DeviceRevokedError("Thiết bị đã bị thu hồi", status_code=410, error_code="DEVICE_REVOKED")
-        if not self.transport.access_token:
+        token = access_token if access_token is not None else self.transport.access_token
+        if not token:
             raise TransportError("Thiếu access_token cho WSS", status_code=401, error_code="MISSING_TOKEN")
 
         ctx = self.transport.tls_factory.build_ssl_context()
@@ -534,12 +563,15 @@ class CommandWebSocketClient:
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
                 "Sec-WebSocket-Version: 13\r\n"
-                f"Authorization: Bearer {self.transport.access_token}\r\n\r\n"
+                f"Authorization: Bearer {token}\r\n\r\n"
             )
             writer.write(req.encode("ascii"))
             await writer.drain()
 
-            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=self.transport.timeout_sec)
+            try:
+                raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=self.transport.timeout_sec)
+            except asyncio.LimitOverrunError as exc:
+                raise TransportError("Header phản hồi WSS vượt quá giới hạn", error_code="WS_HEADER_TOO_LARGE") from exc
             lines = raw_head.decode("iso-8859-1").split("\r\n")
             parts = lines[0].split(" ", 2)
             status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
@@ -672,6 +704,27 @@ class CommandWebSocketClient:
             except Exception:
                 pass
 
+    async def _try_refresh_after_401(self, used_token: str) -> bool:
+        if not self.transport.refresh_token or self.transport.device_id is None:
+            return False
+        if self.transport.access_token != used_token:
+            return True
+        try:
+            if "expected_access_token" in inspect.signature(self.transport.refresh_tokens).parameters:
+                await self.transport.refresh_tokens(expected_access_token=used_token)
+            else:
+                await self.transport.refresh_tokens()
+            return True
+        except DeviceRevokedError:
+            self._stopped = True
+            raise
+        except TransportError as refresh_exc:
+            if refresh_exc.error_code in {"TLS_PIN_MISMATCH", "TLS_CERT_ERROR"}:
+                raise
+            return False
+        except ValidationError:
+            return False
+
     async def run_forever(self, max_attempts: int | None = None) -> None:
         attempt = 0
         fail_idx = 0
@@ -680,7 +733,7 @@ class CommandWebSocketClient:
             attempt += 1
             used_token = self.transport.access_token
             try:
-                reader, writer = await self._connect_and_handshake()
+                reader, writer = await self._connect_and_handshake(used_token)
                 fail_idx = 0
                 immediate_401_retry_used = False
                 await self._serve_connection(reader, writer)
@@ -690,25 +743,10 @@ class CommandWebSocketClient:
             except TransportError as exc:
                 if exc.error_code in {"TLS_PIN_MISMATCH", "TLS_CERT_ERROR"}:
                     raise
-                if exc.status_code == 401:
-                    refreshed = False
-                    if self.transport.refresh_token and self.transport.device_id is not None:
-                        if self.transport.access_token == used_token:
-                            try:
-                                await self.transport.refresh_tokens()
-                                refreshed = True
-                            except DeviceRevokedError:
-                                self._stopped = True
-                                raise
-                            except TransportError as refresh_exc:
-                                if refresh_exc.error_code in {"TLS_PIN_MISMATCH", "TLS_CERT_ERROR"}:
-                                    raise
-                        else:
-                            refreshed = True
-                    if refreshed and not immediate_401_retry_used:
-                        immediate_401_retry_used = True
-                        continue
-            except (asyncio.IncompleteReadError, OSError, TimeoutError):
+                if exc.status_code == 401 and await self._try_refresh_after_401(used_token) and not immediate_401_retry_used:
+                    immediate_401_retry_used = True
+                    continue
+            except (asyncio.IncompleteReadError, OSError, TimeoutError, ValidationError):
                 pass
             if self._stopped or (max_attempts is not None and attempt >= max_attempts):
                 break

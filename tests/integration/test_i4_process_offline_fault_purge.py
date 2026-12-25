@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
+import time
 from uuid import UUID, uuid4
 
 import pytest
@@ -227,6 +228,9 @@ def test_i4_agent_killed_command_ledger_reconcile(tmp_path, tls_cert):
 
         async def _recover_and_replay() -> None:
             await recovered_orch.start()
+            deadline = time.monotonic() + 2.0
+            while not server.command_acks and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
             await recovered_orch.stop()
 
         asyncio.run(_recover_and_replay())

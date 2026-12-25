@@ -1,8 +1,14 @@
 import asyncio
-from uuid import UUID
+import inspect
+import math
+import threading
+from uuid import NAMESPACE_URL, UUID, uuid5
+
 from agent.app_monitor import ForegroundUsageTracker
 from agent.config import DnsAdapterManager
+from agent.crypto import PolicyVerificationError
 from agent.ipc import NamedPipeServer
+from agent.offline import StaleGenerationError
 from agent.runtime import AgentRuntime, QuotaTracker
 from agent.transport import DeviceRevokedError, TransportError
 from shared.models import (
@@ -36,7 +42,7 @@ class AgentOrchestrator:
             ("heartbeat_interval_sec", heartbeat_interval_sec),
             ("outbox_interval_sec", outbox_interval_sec),
         ):
-            if isinstance(val, bool) or val <= 0:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
                 raise ValueError(f"{name} phải lớn hơn 0")
 
         self.runtime = runtime
@@ -52,11 +58,17 @@ class AgentOrchestrator:
 
         self._sync_lock: asyncio.Lock | None = None
         self._sync_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._ack_lock: asyncio.Lock | None = None
+        self._ack_lock_loop: asyncio.AbstractEventLoop | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task] = []
         self._stopped = False
         self._revoked = False
         self._dns_active = False
+        self._dns_op_lock = threading.RLock()
+        self._dns_epoch = 0
+        self._dns_task: asyncio.Task | None = None
+        self._last_dns_error: Exception | None = None
 
         self._prev_on_policy = runtime._on_policy_updated
         self._prev_on_stop = runtime._on_stop_enforcement
@@ -72,6 +84,13 @@ class AgentOrchestrator:
             self._sync_lock = asyncio.Lock()
             self._sync_lock_loop = running
         return self._sync_lock
+
+    def _get_ack_lock(self) -> asyncio.Lock:
+        running = asyncio.get_running_loop()
+        if self._ack_lock is None or self._ack_lock_loop is not running:
+            self._ack_lock = asyncio.Lock()
+            self._ack_lock_loop = running
+        return self._ack_lock
 
     def _resolve_device_id(self) -> UUID:
         did = self.runtime.device_id or getattr(self.transport, "device_id", None)
@@ -89,35 +108,120 @@ class AgentOrchestrator:
             raise ValueError("Chưa xác định được child_id")
         return cid
 
+    def _activate_dns_sync(self, policy: Policy, expected_epoch: int | None = None) -> None:
+        with self._dns_op_lock:
+            if self._stopped or self._revoked or not self.runtime._enforcement_active:
+                return
+            if expected_epoch is not None and self._dns_epoch != expected_epoch:
+                return
+            if not self._dns_active:
+                try:
+                    if self.dns_proxy is not None:
+                        self.dns_proxy.start()
+                        self.dns_proxy.update_policy(policy)
+                    if self.dns_adapter is not None:
+                        self.dns_adapter.snapshot_dns_config()
+                        self.dns_adapter.apply_local_dns(self.dns_bind_host)
+                except Exception:
+                    self._deactivate_dns_sync()
+                    raise
+                self._dns_active = True
+            elif self.dns_proxy is not None:
+                self.dns_proxy.update_policy(policy)
+
+    def _deactivate_dns_sync(self) -> None:
+        with self._dns_op_lock:
+            self._dns_active = False
+            try:
+                if self.dns_adapter is not None:
+                    self.dns_adapter.rollback_dns_config()
+            finally:
+                if self.dns_proxy is not None:
+                    self.dns_proxy.stop()
+
+    def _managed_running_loop(self) -> asyncio.AbstractEventLoop | None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if self._loop is not None and loop is self._loop:
+            return loop
+        return None
+
+    def _same_loop_dns_task(self, loop: asyncio.AbstractEventLoop) -> asyncio.Task | None:
+        task = self._dns_task
+        if task is None or task.done() or task.get_loop() is not loop:
+            return None
+        return task
+
+    async def _wait_dns_task(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            task = self._same_loop_dns_task(loop)
+            if task is None or task is asyncio.current_task():
+                return
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+
+    def _schedule_dns_activate(self, policy: Policy, loop: asyncio.AbstractEventLoop) -> asyncio.Task:
+        epoch = self._dns_epoch
+        prev = self._same_loop_dns_task(loop)
+
+        async def _run() -> None:
+            if prev is not None and prev is not asyncio.current_task():
+                await asyncio.gather(asyncio.shield(prev), return_exceptions=True)
+            try:
+                await asyncio.to_thread(self._activate_dns_sync, policy, epoch)
+            except Exception as exc:
+                self._last_dns_error = exc
+            else:
+                self._last_dns_error = None
+
+        task = loop.create_task(_run())
+        self._dns_task = task
+        return task
+
+    def _schedule_dns_deactivate(self, loop: asyncio.AbstractEventLoop) -> asyncio.Task:
+        prev = self._same_loop_dns_task(loop)
+
+        async def _run() -> None:
+            if prev is not None and prev is not asyncio.current_task():
+                await asyncio.gather(asyncio.shield(prev), return_exceptions=True)
+            try:
+                await asyncio.to_thread(self._deactivate_dns_sync)
+            except Exception as exc:
+                self._last_dns_error = exc
+            else:
+                self._last_dns_error = None
+
+        task = loop.create_task(_run())
+        self._dns_task = task
+        return task
+
+    async def _deactivate_dns_async(self) -> None:
+        self._dns_epoch += 1
+        loop = asyncio.get_running_loop()
+        task = self._schedule_dns_deactivate(loop)
+        await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+
     def _on_runtime_policy_updated(self, policy: Policy) -> None:
         if not self.runtime._enforcement_active:
             return
-        if not self._dns_active:
-            try:
-                if self.dns_proxy is not None:
-                    self.dns_proxy.start()
-                    self.dns_proxy.update_policy(policy)
-                if self.dns_adapter is not None:
-                    self.dns_adapter.snapshot_dns_config()
-                    self.dns_adapter.apply_local_dns(self.dns_bind_host)
-            except Exception:
-                self._deactivate_dns()
-                raise
-            self._dns_active = True
-        elif self.dns_proxy is not None:
-            self.dns_proxy.update_policy(policy)
+        loop = self._managed_running_loop()
+        if loop is not None:
+            self._schedule_dns_activate(policy, loop)
+        else:
+            self._activate_dns_sync(policy)
 
         if self._prev_on_policy is not None:
             self._prev_on_policy(policy)
 
     def _deactivate_dns(self) -> None:
-        self._dns_active = False
-        try:
-            if self.dns_adapter is not None:
-                self.dns_adapter.rollback_dns_config()
-        finally:
-            if self.dns_proxy is not None:
-                self.dns_proxy.stop()
+        self._dns_epoch += 1
+        loop = self._managed_running_loop()
+        if loop is not None:
+            self._schedule_dns_deactivate(loop)
+        else:
+            self._deactivate_dns_sync()
 
     def _on_runtime_stop_enforcement(self) -> None:
         self._deactivate_dns()
@@ -137,9 +241,24 @@ class AgentOrchestrator:
         self.runtime.agent_state = "stopping"
         self._deactivate_dns()
 
+    async def _handle_revoked_async(self) -> None:
+        self._revoked = True
+        self._stopped = True
+        if self.ws_client is not None:
+            self.ws_client.stop()
+        self.runtime._enforcement_active = False
+        self.runtime.agent_state = "stopping"
+        await self._deactivate_dns_async()
+        current = asyncio.current_task()
+        for task in list(self._tasks):
+            if task is not current and not task.done():
+                task.cancel()
+
     def _reset_runtime_after_purge(self) -> None:
         self.runtime.policy = None
         self.runtime._manual_locked = False
+        if self.runtime.agent_state == "locked":
+            self.runtime.agent_state = "ready"
         self.runtime._last_reason = None
         self.runtime._last_set_by = None
         self.runtime.quota_tracker = QuotaTracker()
@@ -148,23 +267,36 @@ class AgentOrchestrator:
 
     async def _send_command_ack(self, ack: CommandAck) -> bool:
         device_id = self._resolve_device_id()
-        try:
-            await self.transport.ack_command(device_id, ack.command_id, ack)
-        except DeviceRevokedError:
-            self._handle_revoked()
-            raise
-        except TransportError:
-            return False
-
         store = self.runtime.store
-        if store is not None:
-            rec = store.get_command_record(device_id, ack.command_id)
-            if rec is not None and rec["status"] in {"applied", "rejected", "failed"}:
-                store.mark_command_result(
-                    device_id, ack.command_id, rec["status"],
-                    applied_at=rec["applied_at"], error_code=rec["error_code"], acked=True,
+        async with self._get_ack_lock():
+            if store is not None and ack.status != "already_applied":
+                existing = store.get_command_record(device_id, ack.command_id)
+                if existing is not None and existing["acked"]:
+                    return True
+            try:
+                if "idempotency_key" in inspect.signature(self.transport.ack_command).parameters:
+                    idem_key = str(uuid5(NAMESPACE_URL, f"ogk:cmd-ack:{device_id}:{ack.command_id}:{ack.status}"))
+                    await self.transport.ack_command(device_id, ack.command_id, ack, idempotency_key=idem_key)
+                else:
+                    await self.transport.ack_command(device_id, ack.command_id, ack)
+            except DeviceRevokedError:
+                await self._handle_revoked_async()
+                raise
+            except TransportError:
+                return False
+
+            if store is not None:
+                rec = store.get_command_record(device_id, ack.command_id)
+                status_matches = rec is not None and (
+                    (rec["status"] == ack.status and rec["status"] in {"applied", "rejected", "failed"})
+                    or (rec["status"] == "applied" and ack.status == "already_applied")
                 )
-        return True
+                if status_matches:
+                    store.mark_command_result(
+                        device_id, ack.command_id, rec["status"],
+                        applied_at=rec["applied_at"], error_code=rec["error_code"], acked=True,
+                    )
+            return True
 
     async def _flush_unacked_commands(self) -> int:
         store = self.runtime.store
@@ -180,70 +312,85 @@ class AgentOrchestrator:
                 ack = CommandAck(command_id=rec["command_id"], status=status, error_code=rec["error_code"])
             else:
                 continue
-            if await self._send_command_ack(ack):
-                sent += 1
+            if not await self._send_command_ack(ack):
+                break
+            sent += 1
         return sent
 
     async def _flush_pending_deletion_ack(self) -> bool:
         store = self.runtime.store
         if store is None:
             return False
-        pending = store.get_pending_deletion_ack()
-        if pending is None:
-            return False
         device_id = self._resolve_device_id()
-        try:
-            await self.transport.ack_deletion(device_id, pending)
-        except DeviceRevokedError:
-            self._handle_revoked()
-            raise
-        except TransportError:
-            return False
-        store.clear_pending_deletion_ack(pending.purge_generation)
-        return True
+        async with self._get_ack_lock():
+            pending = store.get_pending_deletion_ack()
+            if pending is None:
+                return False
+            try:
+                if "idempotency_key" in inspect.signature(self.transport.ack_deletion).parameters:
+                    await self.transport.ack_deletion(device_id, pending, idempotency_key=str(pending.deletion_id))
+                else:
+                    await self.transport.ack_deletion(device_id, pending)
+            except DeviceRevokedError:
+                await self._handle_revoked_async()
+                raise
+            except TransportError:
+                return False
+            store.clear_pending_deletion_ack(pending.purge_generation)
+            return True
 
     async def _sync_policy_once(self) -> Policy:
         device_id = self._resolve_device_id()
+        gen_before = self.runtime._current_purge_generation()
         try:
             signed = await self.transport.fetch_policy(device_id)
         except DeviceRevokedError:
-            self._handle_revoked()
+            await self._handle_revoked_async()
             raise
         if self.runtime.verifier is not None:
-            return self.runtime.apply_signed_policy(signed)
+            verified = self.runtime.apply_signed_policy(signed, purge_generation=gen_before)
+            await self._wait_dns_task()
+            return verified
+        if self.runtime._current_purge_generation() != gen_before:
+            raise StaleGenerationError("Policy thuộc generation cũ đã bị hủy bởi purge")
         self.runtime.apply_policy(signed.payload)
+        await self._wait_dns_task()
         return signed.payload
 
     async def handle_purge_generation(self, new_generation: int, deletion_id: UUID | None = None,
                                       fetch_policy_after: bool = True) -> dict:
         """Dừng uploader, xóa sạch dữ liệu cũ theo generation, gửi DeletionAck và tải policy mới."""
         async with self._get_sync_lock():
+            old_gen = self.runtime._current_purge_generation()
             store = self.runtime.store
             if store is not None:
                 store.execute_purge_generation(new_generation, deletion_id=deletion_id)
-            else:
+            elif new_generation > old_gen:
                 self.runtime._in_memory_purge_gen = max(self.runtime._in_memory_purge_gen, new_generation)
                 self.runtime._in_memory_allowance.clear()
                 self.runtime._in_memory_commands = {
                     k: v for k, v in self.runtime._in_memory_commands.items()
                     if v.get("purge_generation", 0) >= self.runtime._in_memory_purge_gen
                 }
-            self._reset_runtime_after_purge()
-            self._deactivate_dns()
+            if new_generation > old_gen:
+                self._reset_runtime_after_purge()
+                await self._deactivate_dns_async()
             acked = await self._flush_pending_deletion_ack()
-            if fetch_policy_after:
+            if new_generation > old_gen and fetch_policy_after:
                 await self._sync_policy_once()
             return {"purge_generation": new_generation, "deletion_acked": acked}
 
     async def handle_incoming_command(self, command: Command, fetch_policy_after: bool = True) -> CommandAck:
         if command.kind == CommandKind.PURGE:
             async with self._get_sync_lock():
+                old_gen = self.runtime._current_purge_generation()
                 ack = self.runtime.apply_command_once(command)
-                if ack.status == "applied":
-                    self._deactivate_dns()
+                is_new_gen = ack.status == "applied" and command.purge_generation > old_gen
+                if is_new_gen:
+                    await self._deactivate_dns_async()
                 await self._send_command_ack(ack)
                 await self._flush_pending_deletion_ack()
-                if ack.status == "applied" and fetch_policy_after:
+                if is_new_gen and fetch_policy_after:
                     await self._sync_policy_once()
                 return ack
 
@@ -251,21 +398,27 @@ class AgentOrchestrator:
         await self._send_command_ack(ack)
         return ack
 
-    async def run_heartbeat_once(self) -> dict:
-        if self._dns_active and self.dns_adapter is not None:
+    def _reconcile_dns_sync(self) -> None:
+        with self._dns_op_lock:
+            if not self._dns_active or self._stopped or self._revoked or self.dns_adapter is None:
+                return
             reconcile = getattr(self.dns_adapter, "reconcile_dns_if_changed", None)
             if reconcile is not None:
-                try:
-                    await asyncio.to_thread(reconcile, self.dns_bind_host)
-                except Exception:
-                    pass
+                reconcile(self.dns_bind_host)
+
+    async def run_heartbeat_once(self) -> dict:
+        if self._dns_active and self.dns_adapter is not None:
+            try:
+                await asyncio.to_thread(self._reconcile_dns_sync)
+            except Exception:
+                pass
 
         device_id = self._resolve_device_id()
         hb_in = self.runtime.build_heartbeat_input()
         try:
             hb = await self.transport.send_heartbeat(device_id, hb_in)
         except DeviceRevokedError:
-            self._handle_revoked()
+            await self._handle_revoked_async()
             raise
 
         self.runtime.time_tracker.sync_server_time(hb.server_time)
@@ -286,6 +439,20 @@ class AgentOrchestrator:
                     fetch_policy_after=False,
                 )
 
+        policy_updated = False
+        policy_err: Exception | None = None
+        current_ver = self.runtime.policy.version if self.runtime.policy is not None else 0
+        if hb.policy_version > 0 and (self.runtime.policy is None or hb.policy_version != current_ver):
+            try:
+                await self._sync_policy_once()
+                policy_updated = True
+            except DeviceRevokedError:
+                raise
+            except StaleGenerationError:
+                pass
+            except (TransportError, PolicyVerificationError, ValueError) as exc:
+                policy_err = exc
+
         for cmd in hb.commands:
             if cmd.command_id in handled_cmd_ids:
                 continue
@@ -293,12 +460,8 @@ class AgentOrchestrator:
 
         await self._flush_pending_deletion_ack()
         await self._flush_unacked_commands()
-
-        policy_updated = False
-        current_ver = self.runtime.policy.version if self.runtime.policy is not None else 0
-        if hb.policy_version > 0 and (self.runtime.policy is None or hb.policy_version != current_ver):
-            await self._sync_policy_once()
-            policy_updated = True
+        if policy_err is not None:
+            raise policy_err
 
         return {
             "policy_version": hb.policy_version,
@@ -325,7 +488,7 @@ class AgentOrchestrator:
             try:
                 receipt = await self.transport.send_events(device_id, batch)
             except DeviceRevokedError:
-                self._handle_revoked()
+                await self._handle_revoked_async()
                 raise
             except TransportError as exc:
                 if exc.status_code == 409 and exc.error_code in {"STALE_GENERATION", None}:
@@ -380,9 +543,26 @@ class AgentOrchestrator:
                 except RuntimeError:
                     same_loop = False
                 if same_loop:
+                    coro.close()
                     raise RuntimeError("Không gọi đồng bộ IPC proxy ngay trên main event loop")
-                return asyncio.run_coroutine_threadsafe(coro, target_loop).result(timeout=ipc_server.rpc_timeout_sec)
-            return asyncio.run(coro)
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(coro, target_loop)
+                except BaseException:
+                    coro.close()
+                    raise
+                try:
+                    return fut.result(timeout=ipc_server.rpc_timeout_sec)
+                except BaseException:
+                    fut.cancel()
+                    raise
+
+            async def _drain():
+                try:
+                    return await coro
+                finally:
+                    await self._wait_dns_task()
+
+            return asyncio.run(_drain())
 
         class _ThreadSafeRuntimeView:
             @property
@@ -455,7 +635,7 @@ class AgentOrchestrator:
         try:
             await self.ws_client.run_forever()
         except DeviceRevokedError:
-            self._handle_revoked()
+            await self._handle_revoked_async()
         except Exception:
             pass
 
@@ -467,31 +647,43 @@ class AgentOrchestrator:
         self._loop = asyncio.get_running_loop()
         self._stopped = False
 
+        old_gen = self.runtime._current_purge_generation()
         reconciled = self.runtime.reconcile_pending_commands()
-        for ack in reconciled:
-            try:
-                await self._send_command_ack(ack)
-            except DeviceRevokedError:
-                return
-            except TransportError:
-                break
-        try:
-            await self._flush_pending_deletion_ack()
-        except DeviceRevokedError:
-            return
-        except TransportError:
-            pass
-
+        if self.runtime._current_purge_generation() > old_gen:
+            await self._deactivate_dns_async()
         if self.ws_client is not None:
             self.ws_client.on_command = self.handle_incoming_command
 
+        async def _flush_startup_acks() -> None:
+            for ack in reconciled:
+                try:
+                    if not await self._send_command_ack(ack):
+                        break
+                except DeviceRevokedError:
+                    return
+            try:
+                await self._flush_pending_deletion_ack()
+            except DeviceRevokedError:
+                return
+
+        ack_task = asyncio.create_task(_flush_startup_acks())
         self._tasks = [
             asyncio.create_task(self._tick_loop()),
             asyncio.create_task(self._heartbeat_loop()),
             asyncio.create_task(self._outbox_loop()),
+            ack_task,
         ]
         if self.ws_client is not None:
             self._tasks.append(asyncio.create_task(self._ws_loop()))
+        await asyncio.wait({ack_task}, timeout=0.05)
+        if self._revoked:
+            tasks = list(self._tasks)
+            self._tasks.clear()
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise DeviceRevokedError("Thiết bị đã bị thu hồi", status_code=410, error_code="DEVICE_REVOKED")
 
     async def stop(self) -> None:
         self._stopped = True
@@ -509,4 +701,4 @@ class AgentOrchestrator:
                 self.runtime._enqueue_events(self.runtime.usage_tracker.flush_active_segment(now_utc, self.runtime.policy))
             self.runtime._save_checkpoint()
         finally:
-            self._deactivate_dns()
+            await self._deactivate_dns_async()

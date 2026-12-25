@@ -5,6 +5,7 @@ import getpass
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -19,7 +20,7 @@ from agent.ipc import NamedPipeServer
 from agent.offline import LocalStateStore
 from agent.orchestrator import AgentOrchestrator, DnsProxyController
 from agent.runtime import AgentRuntime, SystemMonotonicClock
-from agent.transport import CommandWebSocketClient, HttpDeviceTransport
+from agent.transport import CommandWebSocketClient, DeviceRevokedError, HttpDeviceTransport
 from agent.windows import (
     WindowsAclManager,
     WindowsDPAPIProtector,
@@ -101,7 +102,7 @@ class AgentServiceRunner:
     def __init__(self, config: AgentConfig, orchestrator: AgentOrchestrator, pipe_listener=None,
                  startup_ui_timeout_sec: float = 10.0, poll_interval_sec: float = 0.05) -> None:
         for name, val in (("startup_ui_timeout_sec", startup_ui_timeout_sec), ("poll_interval_sec", poll_interval_sec)):
-            if isinstance(val, bool) or val <= 0:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
                 raise ValueError(f"{name} phải lớn hơn 0")
         self.config = config
         self.orchestrator = orchestrator
@@ -115,7 +116,10 @@ class AgentServiceRunner:
     def request_stop(self) -> None:
         self._stop_requested = True
         if self._loop is not None and self._stop_event is not None and not self._loop.is_closed():
-            self._loop.call_soon_threadsafe(self._stop_event.set)
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
 
     async def _call_listener(self, method_name: str) -> None:
         if self.pipe_listener is None:
@@ -160,7 +164,10 @@ class AgentServiceRunner:
             if runtime.agent_state == "stopping":
                 return "ui_lost"
 
-            await self.orchestrator.start()
+            try:
+                await self.orchestrator.start()
+            except DeviceRevokedError:
+                return "revoked"
             while not self._stop_requested and not self.orchestrator._stopped and runtime.agent_state != "stopping":
                 await self._wait_tick()
 
@@ -187,7 +194,6 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
                          fallback_protector: SecretProtector | None = None,
                          require_pin: bool = True,
                          enable_dns_guard: bool = False) -> AgentServiceRunner:
-
     store = LocalStateStore(config.db_path)
     store.init_schema()
     device_id = _read_device_id(config.device_public_path)
@@ -257,7 +263,6 @@ async def enroll_device(config: AgentConfig, code: str, display_name: str, *,
                         fingerprint_sha256: str | None = None, apply_acl: bool = True,
                         acl_manager=None, protector: SecretProtector | None = None,
                         transport=None, require_pin: bool = True) -> DeviceCredentials:
-
     config.data_dir.mkdir(parents=True, exist_ok=True)
     acl = acl_manager or WindowsAclManager()
     if apply_acl:
@@ -370,10 +375,10 @@ def uninstall_service(config: AgentConfig | None = None, dns_manager=None, scm_b
         try:
             if dns_manager is not None:
                 try:
-                    dns_manager.rollback_dns_config()
-                finally:
                     if dns_guard is not None:
                         dns_guard.disable_outbound_dns_guard()
+                finally:
+                    dns_manager.rollback_dns_config()
             else:
                 WindowsDnsConfigManager(cfg.dns_snapshot_path, dns_guard=dns_guard or WindowsDnsGuard()).rollback_dns_config()
         finally:
@@ -385,7 +390,6 @@ def authorized_uninstall(config: AgentConfig | None = None, *, username: str | N
                          require_pin: bool = True, input_fn=None, password_fn=None,
                          is_admin_fn=None) -> dict:
     """Xác thực phụ huynh, thu hồi thiết bị phía server."""
-
     cfg = config or AgentConfig.from_env(require_pin=require_pin)
     admin_check = is_admin_fn if is_admin_fn is not None else (is_process_admin if scm_backend is None and dns_manager is None else None)
     if admin_check is not None and not admin_check():
@@ -428,20 +432,20 @@ def main(argv: list[str] | None = None) -> int:
     p_enroll.add_argument("--device-name", default=socket.gethostname())
     p_enroll.add_argument("--fingerprint", default=None)
     p_enroll.add_argument("--no-acl", action="store_true")
-    p_enroll.add_argument("--require-pin", action="store_true")
+    p_enroll.add_argument("--require-pin", action="store_true", default=True)
 
     p_fg = sub.add_parser("run-foreground", help="Chạy trực tiếp để test/harness (mặc định không đổi DNS)")
     p_fg.add_argument("--apply-os-dns", action="store_true")
     p_fg.add_argument("--enable-dns-guard", action="store_true")
     p_fg.add_argument("--ui-timeout", type=float, default=10.0)
-    p_fg.add_argument("--require-pin", action="store_true")
+    p_fg.add_argument("--require-pin", action="store_true", default=True)
 
     sub.add_parser("install-service", help="Khóa ACL, đăng ký service LocalSystem và cấu hình SCM Recovery")
     sub.add_parser("start-service", help="Khởi động Windows Service")
     sub.add_parser("uninstall-service", help="Dừng, gỡ Windows Service và hoàn nguyên DNS")
     p_auth_un = sub.add_parser("authorized-uninstall", help="Xác thực phụ huynh, thu hồi thiết bị, gỡ dịch vụ và dọn dữ liệu")
     p_auth_un.add_argument("--username", default=None)
-    p_auth_un.add_argument("--require-pin", action="store_true")
+    p_auth_un.add_argument("--require-pin", action="store_true", default=True)
     sub.add_parser("rollback-dns", help="Khôi phục khẩn cấp DNS về bản gốc")
 
     args = parser.parse_args(argv)
@@ -454,16 +458,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "run-foreground":
         cfg = AgentConfig.from_env(require_pin=args.require_pin)
-        if args.enable_dns_guard:
-            runner = build_service_runner(
-                cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
-                require_pin=args.require_pin, enable_dns_guard=True,
-            )
-        else:
-            runner = build_service_runner(
-                cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
-                require_pin=args.require_pin,
-            )
+        runner = build_service_runner(
+            cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
+            require_pin=args.require_pin, enable_dns_guard=args.enable_dns_guard,
+        )
         runner.run()
         return 0
     if args.command == "install-service":
@@ -482,9 +480,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rollback-dns":
         cfg = AgentConfig.from_env()
         try:
-            WindowsDnsConfigManager(cfg.dns_snapshot_path).rollback_dns_config()
-        finally:
             WindowsDnsGuard().disable_outbound_dns_guard()
+        finally:
+            WindowsDnsConfigManager(cfg.dns_snapshot_path).rollback_dns_config()
         return 0
     return 1
 

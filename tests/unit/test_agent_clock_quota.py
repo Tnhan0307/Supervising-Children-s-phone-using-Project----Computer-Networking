@@ -1,5 +1,6 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from agent.runtime import (
     SystemMonotonicClock,
     TimeAnchorTracker,
 )
-from shared.models import EventType, Policy
+from shared.models import Command, EventType, Policy
 from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES
 
@@ -357,3 +358,145 @@ def test_app_group_budget_enforces_games_keeps_study_and_resets_midnight(tmp_pat
     runtime.record_ui_presence(True)
     runtime.tick()
     assert runtime.group_budget_tracker.remaining_group_sec("games") == 30
+
+
+def test_add_time_across_midnight_before_first_tick_and_no_yesterday_leak(tmp_path):
+    store = LocalStateStore(tmp_path / "allow.db")
+    store.init_schema()
+    policy = _make_policy(weekday_sec=1000, weekend_sec=1000, tz_name="Asia/Ho_Chi_Minh")
+    t_prev = datetime(2026, 12, 4, 16, 55, 0, tzinfo=timezone.utc)
+    t_next = datetime(2026, 12, 4, 17, 5, 0, tzinfo=timezone.utc)
+    clock = FakeClock()
+    rt = AgentRuntime(clock=clock, transport=FakeTransport(), store=store, device_id=policy.device_id)
+    rt.time_tracker.sync_server_time(t_prev)
+    rt.apply_policy(policy)
+    rt.record_ui_presence(True)
+    rt.tick()
+
+    raw_cmd = deepcopy(EXAMPLES["Command"])
+    raw_cmd.update({"device_id": str(policy.device_id), "kind": "add_time", "additional_sec": 300,
+                    "issued_at": t_prev.isoformat().replace("+00:00", "Z"),
+                    "expires_at": (t_prev + timedelta(minutes=30)).isoformat().replace("+00:00", "Z")})
+    assert rt.apply_command_once(Command.model_validate({**raw_cmd, "command_id": str(uuid4())})).status == "applied"
+    assert rt.get_tray_status().remaining_sec == 1300
+
+    clock.advance(600)
+    rt.time_tracker.sync_server_time(t_next)
+    rt.record_ui_presence(True)
+    assert rt.get_tray_status().remaining_sec == 1000
+    assert rt.apply_command_once(Command.model_validate({**raw_cmd, "command_id": str(uuid4()), "additional_sec": 600})).status == "applied"
+    assert rt.get_tray_status().remaining_sec == 1600
+    res = rt.tick()
+    assert res["quota"]["local_day"] == "2026-12-05"
+    assert res["quota"]["used_today_sec"] == 600.0
+    assert res["quota"]["remaining_sec"] == 1000
+
+
+def test_group_budget_reason_limit_and_clock_tamper_audit_log(tmp_path):
+    clock = FakeClock()
+    rt_mem = AgentRuntime(clock=clock, transport=FakeTransport(), wall_clock_fn=lambda: datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc))
+    with pytest.raises(ValueError, match="240"):
+        rt_mem.set_app_group_budgets({"games": {"limit_sec": 60, "apps": ["game.exe"], "reason": "x" * 241}})
+    rt_mem.time_tracker.sync_server_time(datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc))
+    rt_mem.record_ui_presence(True)
+    rt_mem.time_tracker._wall_clock_fn = lambda: datetime(2026, 12, 5, 1, 10, 0, tzinfo=timezone.utc)
+    rt_mem.tick()
+    assert rt_mem._last_clock_drift_sec == 600.0 and rt_mem._last_clock_log_mono is None
+
+    store = LocalStateStore(tmp_path / "state.db")
+    store.init_schema()
+    wall = [datetime(2026, 12, 5, 1, 0, 0, tzinfo=timezone.utc)]
+    rt = AgentRuntime(clock=clock, transport=FakeTransport(), store=store, wall_clock_fn=lambda: wall[0])
+    rt.time_tracker.sync_server_time(wall[0])
+    rt.record_ui_presence(True)
+    wall[0] = datetime(2026, 12, 5, 0, 50, 0, tzinfo=timezone.utc)
+    rt.tick()
+    rt.tick()
+    log_path = tmp_path / "audit_local.log"
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1 and lines[0]["action"] == "clock_tamper"
+    assert "600s" in lines[0]["detail"] and "+600s" not in lines[0]["detail"]
+    clock.advance(301)
+    rt.record_ui_presence(True)
+    rt.tick()
+    lines = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 2
+
+
+def test_batch3_runtime_allowance_binding_lock_events_and_states(tmp_path):
+    store = LocalStateStore(tmp_path / "b3.db")
+    store.init_schema()
+    t0 = datetime(2026, 12, 4, 18, 0, 0, tzinfo=timezone.utc)
+    clk = FakeClock()
+    rt = AgentRuntime(clock=clk, transport=FakeTransport(), store=store, wall_clock_fn=lambda: t0)
+    rt.time_tracker.sync_server_time(t0)
+    policy = _make_policy(weekday_sec=1000, weekend_sec=1000, tz_name="Asia/Ho_Chi_Minh", effective_at=t0 - timedelta(days=1), expires_at=t0 + timedelta(days=7))
+    raw_cmd = deepcopy(EXAMPLES["Command"])
+    raw_cmd.update({
+        "command_id": str(uuid4()), "device_id": str(policy.device_id), "kind": "add_time", "additional_sec": 900,
+        "issued_at": t0.isoformat().replace("+00:00", "Z"), "expires_at": (t0 + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+    })
+    assert rt.apply_command_once(Command.model_validate(raw_cmd)).status == "applied"
+    rt.apply_policy(policy)
+    assert store.sum_allowance_sec(policy.device_id, "2026-12-05") == 900
+    assert store.sum_allowance_sec(policy.device_id, "2026-12-06") == 0
+
+    class _FlakyLocker:
+        def __init__(self) -> None:
+            self.fail = True
+
+        def lock_workstation(self) -> None:
+            if self.fail:
+                raise OSError("transient lock error")
+
+    class _FgInspector:
+        def get_foreground_process(self):
+            return ProcessSnapshot(11, "game", tmp_path / "game.exe")
+
+        def list_running_processes(self):
+            return [ProcessSnapshot(11, "game", tmp_path / "game.exe")]
+
+        def terminate_process(self, _pid: int) -> None:
+            pass
+
+    locked_store = LocalStateStore(tmp_path / "b3_lock.db")
+    locked_store.init_schema()
+    clk2 = FakeClock()
+    locker = _FlakyLocker()
+    rt2 = AgentRuntime(
+        clock=clk2, transport=FakeTransport(), store=locked_store,
+        process_inspector=_FgInspector(), workstation_locker=locker, wall_clock_fn=lambda: t0,
+    )
+    rt2.time_tracker.sync_server_time(t0)
+    rt2.set_app_group_budgets({"games": {"limit_sec": 60, "apps": ["game.exe"]}})
+    rt2.apply_policy(policy)
+    rt2.record_ui_presence(True)
+    rt2.tick()
+    clk2.advance(5)
+    rt2.tick()
+    assert rt2.group_budget_tracker._used_sec["games"] == pytest.approx(5.0)
+
+    rt2._manual_locked = True
+    clk2.advance(3)
+    rt2.record_ui_presence(True)
+    used_before = rt2.quota_tracker.used_today_sec
+    with pytest.raises(OSError):
+        rt2.tick()
+    assert rt2.quota_tracker.used_today_sec == used_before
+    batch = locked_store.dequeue_pending_batch(limit=20)
+    assert batch is not None and any(it.event.type == EventType.LOCKED for it in batch.items)
+
+    rt2.apply_policy(_make_policy(weekday_sec=1000, weekend_sec=1000, tz_name="Asia/Ho_Chi_Minh", effective_at=t0 - timedelta(days=1), expires_at=t0 + timedelta(days=1)))
+    rt2._enforcement_active = False
+    rt2._last_reason = "Chính sách offline đã hết hạn 7 ngày — mở truy cập an toàn"
+    rt2.apply_policy(policy)
+    assert rt2.get_tray_status().reason == "Phụ huynh khóa thiết bị từ xa"
+
+    rt2.stop_when_ui_unavailable()
+    rt2.record_ui_presence(True)
+    assert rt2.tray_visible is False and rt2.agent_state == "stopping"
+
+    with locked_store._tx() as conn:
+        conn.execute("UPDATE runtime_checkpoint SET active_app_name = '.exe' WHERE id = 1")
+    rt_bad = AgentRuntime(clock=FakeClock(), transport=FakeTransport(), store=LocalStateStore(tmp_path / "b3_lock.db"))
+    assert rt_bad.usage_tracker.active_app_name is None

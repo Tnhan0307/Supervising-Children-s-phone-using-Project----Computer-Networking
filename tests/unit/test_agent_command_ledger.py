@@ -6,13 +6,11 @@ import json
 from pathlib import Path
 from uuid import UUID, uuid4
 
-import pytest
-
 from agent.config import WorkstationLocker
 from agent.crypto import PolicyKeyRing, PolicyVerifier
 from agent.offline import LocalStateStore
 from agent.runtime import AgentRuntime
-from shared.models import Command, CommandKind, DeletionAck, Policy, SignedPolicy
+from shared.models import Command, DeletionAck, Policy, SignedPolicy
 from shared.signing import canonical_policy_bytes
 from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES
@@ -236,3 +234,65 @@ def test_reconcile_recovers_pending_purge_after_crash_and_apply_policy_keeps_man
     assert any(a.command_id == cmd_purge.command_id and a.status == "applied" for a in acks)
     assert rt2.store.get_purge_generation() == 1
     assert rt2.store.get_pending_deletion_ack() == DeletionAck(purge_generation=1, deletion_id=cmd_purge.command_id)
+
+def test_same_gen_purge_keeps_ram_reconcile_order_and_atomic_expired_add_time(tmp_path):
+    db_path = tmp_path / "batch2.db"
+    store = LocalStateStore(db_path)
+    store.init_schema()
+    policy = _make_signed_policy().payload
+    now = datetime(2026, 12, 6, 2, 0, 0, tzinfo=timezone.utc)
+    locker = _FakeLocker()
+
+    rt = AgentRuntime(FakeClock(), FakeTransport(), store=store, device_id=policy.device_id, workstation_locker=locker)
+    rt.time_tracker.sync_server_time(now)
+    rt.apply_policy(policy)
+    rt.record_ui_presence(True)
+    rt.apply_command_once(_make_command(policy.device_id, "lock", issued_at=now))
+
+    expired_add = _make_command(
+        policy.device_id, "add_time", additional_sec=900, purge_generation=0,
+        issued_at=now - timedelta(minutes=10), expires_at=now - timedelta(seconds=1),
+    )
+    assert rt.apply_command_once(expired_add).error_code == "COMMAND_EXPIRED"
+    assert store.sum_allowance_sec(policy.device_id) == 0
+    assert store.get_command_record(policy.device_id, expired_add.command_id)["status"] == "rejected"
+
+    same_gen_purge = _make_command(policy.device_id, "purge_data", purge_generation=0, issued_at=now)
+    assert rt.apply_command_once(same_gen_purge).status == "applied"
+    assert rt.policy is not None and rt._manual_locked is True
+
+    old_lock = _make_command(policy.device_id, "lock", purge_generation=0, issued_at=now)
+    new_purge = _make_command(policy.device_id, "purge_data", purge_generation=1, issued_at=now)
+    store.record_command_intent(old_lock, desired_state="locked")
+    store.record_command_intent(new_purge, desired_state="purged")
+
+    locker2 = _FakeLocker()
+    rt2 = AgentRuntime(FakeClock(), FakeTransport(), store=LocalStateStore(db_path), device_id=policy.device_id, workstation_locker=locker2)
+    acks = rt2.reconcile_pending_commands()
+    assert [a.command_id for a in acks if a.command_id in {old_lock.command_id, new_purge.command_id}] == [new_purge.command_id]
+    assert locker2.lock_calls == 0
+    assert rt2.store.get_purge_generation() == 1
+
+    store0 = LocalStateStore(tmp_path / "gen0.db")
+    store0.init_schema()
+    assert store0.execute_purge_generation(0, deletion_id=uuid4()) == 0
+    assert store0.get_pending_deletion_ack() is None
+
+    class _FailLocker(WorkstationLocker):
+        def lock_workstation(self) -> None:
+            raise OSError("WTS failed")
+
+    rt3 = AgentRuntime(FakeClock(), FakeTransport(), store=store0, device_id=policy.device_id, workstation_locker=_FailLocker())
+    rt3.time_tracker.sync_server_time(now)
+    rt3.apply_policy(policy)
+    rt3.record_ui_presence(True)
+    outbox_before = store0.count_outbox()
+    lock_fail = _make_command(policy.device_id, "lock", purge_generation=0, issued_at=now)
+    assert rt3.apply_command_once(lock_fail).status == "failed"
+    assert rt3._manual_locked is False and rt3.agent_state == "ready"
+    assert store0.count_outbox() == outbox_before
+
+    rt3.agent_state = "locked"
+    rt3._manual_locked = True
+    assert rt3.apply_command_once(_make_command(policy.device_id, "purge_data", purge_generation=1, issued_at=now)).status == "applied"
+    assert rt3.agent_state == "ready" and rt3._manual_locked is False

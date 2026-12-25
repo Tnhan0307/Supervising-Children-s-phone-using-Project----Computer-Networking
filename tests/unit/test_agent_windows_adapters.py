@@ -1,7 +1,10 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +16,7 @@ from agent.windows import (
     WindowsDPAPIProtector,
     WindowsDnsConfigManager,
     WindowsDnsGuard,
+    WindowsNamedPipeListener,
     WindowsPipeSecurity,
     WindowsProcessInspector,
     WindowsSessionMonitor,
@@ -305,13 +309,21 @@ def test_session0_wts_idle_lock_states_and_disconnect_locker():
     assert mon_idle.get_idle_seconds() == pytest.approx(2.5)
     assert mon_idle.is_session_locked() is False
 
+    console_backend = _FakeSession0(100_000_000, 0, 0, 1)
+    console_backend.winstation_name = "Console"
+    console_backend.get_wts_input_times = lambda: (100_000_000_000, 1)
+    assert WindowsSessionMonitor(session_backend=console_backend).get_idle_seconds() == 0.0
+
     mon_zero = WindowsSessionMonitor(session_backend=_FakeSession0(100_000_000, 0, 4, 1))
     assert mon_zero.get_idle_seconds() == 0.0
     assert mon_zero.is_session_locked() is True
 
     assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, 0)).is_session_locked() is True
-    assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, -1, fallback_locked=True)).is_session_locked() is True
+    assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, -1, fallback_locked=True)).is_session_locked() is False
     assert WindowsSessionMonitor(session_backend=_FakeSession0(0, 0, 0, -1, fallback_locked=False)).is_session_locked() is False
+    interactive_unknown = _FakeSession0(0, 0, 0, -1, fallback_locked=True)
+    interactive_unknown.current_session_id = 1
+    assert WindowsSessionMonitor(session_backend=interactive_unknown).is_session_locked() is True
 
     disconnected: list[int] = []
 
@@ -380,9 +392,108 @@ def test_dns_guard_firewall_detection_and_lifo_rollback(tmp_path):
     mgr = WindowsDnsConfigManager(backup_path, command_runner=ps_runner, dns_guard=fake_guard)
     mgr.apply_local_dns("127.0.0.1")
     assert "guard.enable" in events
+    drift_guard = SimpleNamespace(
+        enable_outbound_dns_guard=lambda: None,
+        disable_outbound_dns_guard=lambda: None,
+        detect_manual_dns_change=lambda _h: [{"interface_index": 7, "alias": "Wi-Fi", "servers": ["8.8.8.8"]}],
+    )
+    mgr.dns_guard = drift_guard
+    events.clear()
+    healed = mgr.reconcile_dns_if_changed("127.0.0.1")
+    assert [h["interface_index"] for h in healed] == [7] and "ps" in events
+    mgr.dns_guard = fake_guard
     events.clear()
     mgr.rollback_dns_config()
     assert events[0] == "guard.disable" and not backup_path.exists()
     events.clear()
     mgr.rollback_dns_config()
     assert events == ["guard.disable"]
+
+
+def test_pipe_listener_defaults_max_instances_4_and_cleans_executor():
+    stopped = threading.Event()
+
+    class _FakeBackend:
+        def accept_once(self, pipe_name, child_sid, reject_flag, max_instances, is_first):
+            stopped.wait(timeout=1.0)
+            return None
+
+        def close(self):
+            stopped.set()
+
+    listener = WindowsNamedPipeListener(r"\\.\pipe\ogk-test", SimpleNamespace(), listener_backend=_FakeBackend())
+    assert listener.max_instances == 4
+
+    async def scenario():
+        await listener.start()
+        ex = listener._executor
+        assert isinstance(ex, ThreadPoolExecutor)
+        await asyncio.sleep(0.02)
+        await listener.stop()
+        assert listener._executor is None and ex._shutdown is True
+
+    asyncio.run(scenario())
+
+    closed: list[str] = []
+    closed_evt = threading.Event()
+
+    class _FakeSession:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self._executor = None
+
+        def close(self) -> None:
+            closed.append(self.tag)
+            if self.tag == "late":
+                closed_evt.set()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _LateBackend:
+        def accept_once(self, pipe_name, child_sid, reject_flag, max_instances, is_first):
+            entered.set()
+            release.wait(timeout=1.0)
+            return _FakeSession("late")
+
+        def close(self):
+            release.set()
+
+    late_listener = WindowsNamedPipeListener(r"\\.\pipe\ogk-late", SimpleNamespace(), listener_backend=_LateBackend())
+
+    async def late_scenario():
+        await late_listener.start()
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        await late_listener.stop()
+        assert await asyncio.to_thread(closed_evt.wait, 1.0)
+
+    asyncio.run(late_scenario())
+    assert "late" in closed
+
+    class _OneShotBackend:
+        def __init__(self) -> None:
+            self.sent = False
+
+        def accept_once(self, pipe_name, child_sid, reject_flag, max_instances, is_first):
+            if not self.sent:
+                self.sent = True
+                return _FakeSession("queued")
+            return None
+
+    async def queued_scenario():
+        async def _noop(_s):
+            await asyncio.sleep(1.0)
+        q_listener = WindowsNamedPipeListener(
+            r"\\.\pipe\ogk-q", SimpleNamespace(serve_authenticated_session=_noop),
+            listener_backend=_OneShotBackend(),
+        )
+        await q_listener.start()
+        for _ in range(20):
+            if q_listener._client_tasks:
+                break
+            await asyncio.sleep(0.005)
+        assert len(q_listener._sessions) == 1
+        await q_listener.stop()
+
+    asyncio.run(queued_scenario())
+    assert "queued" in closed
