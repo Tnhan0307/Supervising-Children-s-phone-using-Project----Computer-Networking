@@ -464,9 +464,9 @@ async function load() {
     ['todayReport', childURL(`/reports?${todayQuery}`)],
     ['policy', childURL('/policy')],
     ['requests', childURL('/requests')],
-    ['audit', childURL('/audit')]
+    ['audit', childURL('/audit')],
+    ['devices', childURL('/devices')]
   ];
-  if (demo || state.principal?.role !== 'child-view') operations.push(['devices', childURL('/devices')]);
   if (demo) operations.push(['context', '/preview/context']);
   const results = await Promise.allSettled(operations.map(([, url]) => api.request(url)));
   if (current !== generation) return;
@@ -591,14 +591,21 @@ function addRule(kind) {
 }
 
 function ask(kind) {
-  const device = state.devices.find(row => !row.revoked)?.device_id || new URLSearchParams(location.search).get('device');
-  if (!device) {
-    toast('Cần ghép thiết bị hoặc mở góc của con từ thiết bị đã ghép.', true);
+  const activeDevices = state.devices.filter(row => !row.revoked);
+  if (!activeDevices.length) {
+    toast('Cần ghép thiết bị cho hồ sơ của con trước khi gửi yêu cầu.', true);
     return;
   }
+  const preferredId = new URLSearchParams(location.search).get('device');
+  const selectedDevice = activeDevices.find(row => row.device_id === preferredId) ?? activeDevices[0];
+  const deviceField = activeDevices.length > 1
+    ? `<label class="field">Thiết bị<select name="device">${activeDevices.map(row =>
+      `<option value="${e(row.device_id)}"${row === selectedDevice ? ' selected' : ''}>${e(row.display_name)}</option>`
+    ).join('')}</select></label>`
+    : '';
   const more = kind === 'more_time';
   dialog(more ? 'Con muốn xin thêm giờ' : 'Con nghĩ trang này bị chặn nhầm',
-    `<p class="dialog-copy">Phụ huynh sẽ nhận được yêu cầu và có thể gửi phản hồi cho con.</p>${more?'<label class="field">Thêm bao nhiêu phút?<select name="minutes"><option value="15">15 phút</option><option value="30">30 phút</option><option value="45">45 phút</option></select></label>':'<label class="field">Tên miền của trang<input name="domain" placeholder="library.example.com" required><small>Chỉ nhập tên miền, bỏ phần https:// và đường dẫn.</small></label>'}<label class="field request-reason-field">${more?'Con cần thêm thời gian để làm gì?':'Vì sao con nghĩ trang này bị chặn nhầm?'}<textarea name="reason" required maxlength="500" rows="3" placeholder="Ví dụ: Con cần làm xong bài tập Toán."></textarea><small>Tối đa 500 ký tự, phụ huynh sẽ đọc được lý do này.</small></label>`,
+    `<p class="dialog-copy">Phụ huynh sẽ nhận được yêu cầu và có thể gửi phản hồi cho con.</p>${deviceField}${more?'<label class="field">Thêm bao nhiêu phút?<select name="minutes"><option value="15">15 phút</option><option value="30">30 phút</option><option value="45">45 phút</option></select></label>':'<label class="field">Tên miền của trang<input name="domain" placeholder="library.example.com" required><small>Chỉ nhập tên miền, bỏ phần https:// và đường dẫn.</small></label>'}<label class="field request-reason-field">${more?'Con cần thêm thời gian để làm gì?':'Vì sao con nghĩ trang này bị chặn nhầm?'}<textarea name="reason" required maxlength="500" rows="3" placeholder="Ví dụ: Con cần làm xong bài tập Toán."></textarea><small>Tối đa 500 ký tự, phụ huynh sẽ đọc được lý do này.</small></label>`,
     async form => {
       const body = {
         request_id: crypto.randomUUID(),
@@ -612,7 +619,7 @@ function ask(kind) {
         method: 'POST',
         body: {
           ...body,
-          device_id: device
+          device_id: form.get('device') ?? selectedDevice.device_id
         }
       });
       await load();
