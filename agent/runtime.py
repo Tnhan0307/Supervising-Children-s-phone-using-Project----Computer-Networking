@@ -563,6 +563,32 @@ class AgentRuntime:
             )
         ]
 
+    def record_dns_event(self, action: str, report_domain: str | None,
+                         reason: str | None = None, policy: Policy | None = None) -> ActivityEvent | None:
+        if action not in {"allow", "block", "safesearch"} or not report_domain:
+            return None
+        active_policy = policy or self.policy
+        if active_policy is None:
+            return None
+        event_type = EventType.BLOCKED_DOMAIN if action == "block" else EventType.DOMAIN_QUERY
+        try:
+            ev = ActivityEvent(
+                ts=self.time_tracker.estimated_utc().replace(microsecond=0),
+                device_id=active_policy.device_id,
+                child_id=active_policy.child_id,
+                type=event_type,
+                subject=report_domain,
+                duration_sec=0,
+                policy_id=active_policy.policy_id,
+            )
+        except ValueError:
+            return None
+        self._enqueue_events([ev])
+        if action == "block" and reason and self.agent_state != "locked" and not self._manual_locked:
+            self._last_reason = reason
+            self._last_set_by = None
+        return ev
+
     def _save_checkpoint(self) -> None:
         if self.store is None:
             return

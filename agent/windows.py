@@ -5,16 +5,19 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
 import threading
+from urllib.parse import urlsplit
 
 from agent.config import (
-    DnsAdapterManager, PipePeerAuthenticator, PipePeerIdentity,
+    AgentConfig, DnsAdapterManager, PipePeerAuthenticator, PipePeerIdentity,
     ProcessInspector, ProcessSnapshot, SecretProtector, SessionMonitor, WorkstationLocker,
 )
 from agent.ipc import MAX_FRAME_BYTES, NamedPipeServer
+from agent.orchestrator import DnsProxyController
 
 def _validate_sid(sid: str) -> str:
     cleaned = sid.strip() if isinstance(sid, str) else ""
@@ -1078,6 +1081,359 @@ class WindowsScmBackend:
         except Exception as exc:
             if getattr(exc, "winerror", None) != 1060:
                 raise
+
+def _recv_exact_bytes(conn: socket.socket, size: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < size:
+        part = conn.recv(size - len(chunks))
+        if not part:
+            break
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def _filter_non_loopback_ips(ips: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    for raw in ips:
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if not addr.is_loopback and text not in cleaned:
+            cleaned.append(text)
+    return tuple(cleaned)
+
+
+class LocalDnsProxyController(DnsProxyController):
+    """Mở listener DNS cục bộ UDP/TCP, chuyển tiếp passthrough và phát sự kiện lọc web."""
+
+    def __init__(self, dns_core, *, bind_host: str = "127.0.0.1", bind_port: int = 53,
+                 upstream_dns: tuple[str, ...] = ("1.1.1.1", "8.8.8.8"),
+                 exempt_domains: set[str] | tuple[str, ...] | list[str] | None = None,
+                 raw_forwarder=None, on_dns_event=None, socket_timeout_sec: float = 0.5) -> None:
+        if isinstance(bind_port, bool) or not isinstance(bind_port, int) or not (0 <= bind_port <= 65535):
+            raise ValueError("bind_port không hợp lệ")
+        if isinstance(socket_timeout_sec, bool) or not isinstance(socket_timeout_sec, (int, float)) or not math.isfinite(socket_timeout_sec) or socket_timeout_sec <= 0:
+            raise ValueError("socket_timeout_sec phải lớn hơn 0")
+        self.dns_core = dns_core
+        self.bind_host = bind_host
+        self.bind_port = bind_port
+        self.upstream_dns = _filter_non_loopback_ips(upstream_dns)
+        self.exempt_domains = {
+            str(d).strip().rstrip(".").lower()
+            for d in (exempt_domains or ())
+            if isinstance(d, str) and d.strip().rstrip(".")
+        }
+        self._raw_forwarder = raw_forwarder
+        self._on_dns_event = on_dns_event
+        self.socket_timeout_sec = float(socket_timeout_sec)
+        self._lock = threading.RLock()
+        self._policy = None
+        self._stopped = True
+        self._udp_sock: socket.socket | None = None
+        self._tcp_sock: socket.socket | None = None
+        self._udp_thread: threading.Thread | None = None
+        self._tcp_thread: threading.Thread | None = None
+        self.udp_port: int | None = None
+        self.tcp_port: int | None = None
+
+    @classmethod
+    def from_config(cls, config: AgentConfig, *, categories_path: Path | None = None) -> "LocalDnsProxyController":
+        import agent.dns as dns_mod
+        import dns.exception
+        import dns.resolver
+
+        exempt: set[str] = set()
+        host = (urlsplit(config.public_origin).hostname or "").strip().rstrip(".").lower()
+        if host:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                exempt.add(host)
+
+        upstreams = _filter_non_loopback_ips(config.upstream_dns)
+        cat_file = categories_path or (Path(__file__).resolve().parents[1] / "data" / "classification.json")
+        categories = {}
+        loader = getattr(dns_mod, "load_categories_from_json", None)
+        if callable(loader) and cat_file.exists():
+            try:
+                categories = loader(cat_file, require_reviewed=True)
+            except (OSError, ValueError):
+                categories = {}
+
+        def _safe_resolve(lookup_name: str, qtype_name: str) -> tuple[list[str], int]:
+            saw_timeout = False
+            last_exc: Exception | None = None
+            for server_ip in upstreams:
+                resolver = dns.resolver.Resolver(configure=False)
+                resolver.nameservers = [server_ip]
+                try:
+                    answer = resolver.resolve(lookup_name, qtype_name, search=False, lifetime=2.0)
+                    answers = [record.to_text() for record in answer]
+                    ttl = int(answer.rrset.ttl) if answer.rrset is not None else 30
+                    return answers, ttl
+                except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                    return [], 30
+                except dns.resolver.LifetimeTimeout as exc:
+                    saw_timeout = True
+                    last_exc = exc
+                except (dns.resolver.NoNameservers, dns.exception.DNSException, OSError) as exc:
+                    last_exc = exc
+            if saw_timeout:
+                raise TimeoutError("DNS upstream timeout") from last_exc
+            if last_exc is not None:
+                raise last_exc
+            return [], 30
+
+        dns_core = dns_mod.FilteringDNS(
+            exempt_domains=exempt,
+            categories=categories,
+            resolver=_safe_resolve if upstreams else None,
+        )
+        return cls(
+            dns_core,
+            bind_host=config.dns_bind_host,
+            bind_port=config.dns_bind_port,
+            upstream_dns=config.upstream_dns,
+            exempt_domains=exempt,
+        )
+
+    def set_event_callback(self, callback) -> None:
+        with self._lock:
+            self._on_dns_event = callback
+
+    def update_policy(self, policy) -> None:
+        with self._lock:
+            self._policy = policy
+
+    def _emit_event(self, callback, action: str, report_domain: str | None,
+                    reason: str | None, policy) -> None:
+        if callback is None or action not in {"allow", "block", "safesearch"} or not report_domain:
+            return
+        try:
+            callback(action, report_domain, reason, policy)
+        except Exception:
+            pass
+
+    def _forward_raw_wire(self, raw_query: bytes, *, tcp: bool = False) -> bytes | None:
+        if self._raw_forwarder is not None:
+            return self._raw_forwarder(raw_query, tcp=tcp)
+        for server_ip in self.upstream_dns:
+            try:
+                family = socket.AF_INET6 if ":" in server_ip else socket.AF_INET
+                if tcp:
+                    with socket.socket(family, socket.SOCK_STREAM) as sock:
+                        sock.settimeout(2.0)
+                        sock.connect((server_ip, 53))
+                        sock.sendall(struct.pack("!H", len(raw_query)) + raw_query)
+                        hdr = _recv_exact_bytes(sock, 2)
+                        if len(hdr) != 2:
+                            continue
+                        (length,) = struct.unpack("!H", hdr)
+                        if not (0 < length <= 65535):
+                            continue
+                        body = _recv_exact_bytes(sock, length)
+                        if len(body) == length:
+                            return body
+                else:
+                    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                        sock.settimeout(2.0)
+                        sock.sendto(raw_query, (server_ip, 53))
+                        data, _ = sock.recvfrom(4096)
+                        if data:
+                            return data
+            except OSError:
+                continue
+        return None
+
+    def _build_dns_response(self, query_msg, qname_obj, qtype, result) -> bytes:
+        import dns.exception
+        import dns.message
+        import dns.rcode
+        import dns.rdataclass
+        import dns.rrset
+
+        resp = dns.message.make_response(query_msg)
+        if result.action == "block":
+            resp.set_rcode(dns.rcode.NXDOMAIN)
+            return resp.to_wire()
+        if result.action == "error":
+            resp.set_rcode(dns.rcode.SERVFAIL)
+            return resp.to_wire()
+        resp.set_rcode(dns.rcode.NOERROR)
+        if result.answers:
+            try:
+                rrset = dns.rrset.from_text_list(
+                    qname_obj, int(result.ttl_sec), dns.rdataclass.IN, qtype, list(result.answers),
+                )
+                resp.answer.append(rrset)
+            except (dns.exception.DNSException, ValueError):
+                resp.set_rcode(dns.rcode.SERVFAIL)
+        return resp.to_wire()
+
+    def handle_wire_query(self, raw_query: bytes, *, tcp: bool = False) -> bytes | None:
+        import dns.exception
+        import dns.message
+        import dns.rcode
+        import dns.rdatatype
+        from pydantic import ValidationError
+        from shared.models import DNSQuery
+
+        try:
+            query_msg = dns.message.from_wire(raw_query)
+        except dns.exception.DNSException:
+            return None
+        if not query_msg.question:
+            return None
+        question = query_msg.question[0]
+        raw_qname = str(question.name).rstrip(".").lower()
+        qtype_name = dns.rdatatype.to_text(question.rdtype)
+
+        with self._lock:
+            policy = self._policy
+            callback = self._on_dns_event
+
+        if (
+            policy is None
+            or qtype_name not in {"A", "AAAA", "CNAME"}
+            or "." not in raw_qname
+            or raw_qname in self.exempt_domains
+        ):
+            return self._forward_raw_wire(raw_query, tcp=tcp)
+        try:
+            dns_query = DNSQuery(qname=raw_qname, qtype=qtype_name)
+        except (ValidationError, ValueError):
+            return self._forward_raw_wire(raw_query, tcp=tcp)
+
+        try:
+            result = self.dns_core.resolve(dns_query, policy)
+        except Exception:
+            resp = dns.message.make_response(query_msg)
+            resp.set_rcode(dns.rcode.SERVFAIL)
+            return resp.to_wire()
+
+        self._emit_event(callback, result.action, result.report_domain, result.reason, policy)
+        return self._build_dns_response(query_msg, question.name, question.rdtype, result)
+
+    def _udp_loop(self, sock: socket.socket) -> None:
+        while True:
+            with self._lock:
+                if self._stopped:
+                    return
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            reply = self.handle_wire_query(data, tcp=False)
+            if reply:
+                try:
+                    sock.sendto(reply, addr)
+                except OSError:
+                    if self._stopped:
+                        return
+
+    def _handle_tcp_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            hdr = _recv_exact_bytes(conn, 2)
+            if len(hdr) != 2:
+                return
+            (length,) = struct.unpack("!H", hdr)
+            if not (0 < length <= 65535):
+                return
+            body = _recv_exact_bytes(conn, length)
+            if len(body) != length:
+                return
+            reply = self.handle_wire_query(body, tcp=True)
+            if reply:
+                conn.sendall(struct.pack("!H", len(reply)) + reply)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _tcp_loop(self, sock: socket.socket) -> None:
+        while True:
+            with self._lock:
+                if self._stopped:
+                    return
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._handle_tcp_client, args=(conn,), daemon=True).start()
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._stopped:
+                return
+            family = socket.AF_INET6 if ":" in self.bind_host else socket.AF_INET
+            udp_sock = socket.socket(family, socket.SOCK_DGRAM)
+            tcp_sock = None
+            try:
+                udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                udp_sock.settimeout(self.socket_timeout_sec)
+                udp_sock.bind((self.bind_host, self.bind_port))
+
+                tcp_sock = socket.socket(family, socket.SOCK_STREAM)
+                tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tcp_sock.settimeout(self.socket_timeout_sec)
+                tcp_sock.bind((self.bind_host, self.bind_port))
+                tcp_sock.listen(32)
+            except Exception:
+                for sock in (tcp_sock, udp_sock):
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                raise
+
+            self._udp_sock = udp_sock
+            self._tcp_sock = tcp_sock
+            self.udp_port = udp_sock.getsockname()[1]
+            self.tcp_port = tcp_sock.getsockname()[1]
+            self._stopped = False
+            self._udp_thread = threading.Thread(target=self._udp_loop, args=(udp_sock,), daemon=True)
+            self._tcp_thread = threading.Thread(target=self._tcp_loop, args=(tcp_sock,), daemon=True)
+            self._udp_thread.start()
+            self._tcp_thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            udp_sock = self._udp_sock
+            tcp_sock = self._tcp_sock
+            udp_thread = self._udp_thread
+            tcp_thread = self._tcp_thread
+            self._udp_sock = None
+            self._tcp_sock = None
+            self._udp_thread = None
+            self._tcp_thread = None
+            self.udp_port = None
+            self.tcp_port = None
+        for sock in (udp_sock, tcp_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        for thread in (udp_thread, tcp_thread):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+
 
 def is_process_admin() -> bool:
     try:

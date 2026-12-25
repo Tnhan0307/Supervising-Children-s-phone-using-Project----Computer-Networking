@@ -753,3 +753,29 @@ def test_startup_purge_deactivates_dns_ack_safety_and_time_anchor_lock(tmp_path)
     asyncio.run(race_purge())
     assert store_p.get_purge_generation() == 1
     assert store_p.load_active_policy() is None
+
+
+def test_stale_409_conflict_code_and_dns_event_outbox(tmp_path):
+    _, store, transport, dns_proxy, _, _, runtime, orch = _build_env(tmp_path / "dns_409")
+    cb_holder = []
+    dns_proxy.set_event_callback = cb_holder.append
+    AgentOrchestrator(runtime, transport, dns_proxy=dns_proxy)
+    assert len(cb_holder) == 1
+
+    policy = runtime.apply_signed_policy(_sign_policy(1))
+    cb_holder[0]("block", "example.com", "Chặn demo", policy)
+    cb_holder[0]("allow", "ok.test", "OK", policy)
+    batch = store.dequeue_pending_batch(limit=10)
+    assert batch is not None
+    assert [(item.event.type.value, item.event.subject, item.event.duration_sec) for item in batch.items] == [
+        ("blocked_domain", "example.com", 0),
+        ("domain_query", "ok.test", 0),
+    ]
+
+    async def fail_conflict(_did, _batch):
+        raise TransportError("conflict", status_code=409, error_code="CONFLICT_OR_STALE_GENERATION")
+
+    transport.send_events = fail_conflict
+    transport.heartbeat_outputs.append(HeartbeatOutput(server_time=BASE_UTC, policy_version=1, purge_generation=0, commands=[]))
+    res = asyncio.run(orch.flush_outbox_once())
+    assert res == {"sent": 0, "stale_generation": True}
