@@ -1,17 +1,21 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
+from agent.config import ProcessSnapshot
 from agent.offline import LocalStateStore
 from agent.runtime import (
+    AgentRuntime,
     QuotaTracker,
     ScheduleEvaluator,
     SystemMonotonicClock,
     TimeAnchorTracker,
 )
-from shared.models import Policy
-from tests.fakes import FakeClock
+from shared.models import EventType, Policy
+from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES
 
 def _make_policy(
@@ -296,3 +300,60 @@ def test_restore_from_checkpoint_does_not_refire_past_warnings():
     r440 = quota.advance(clock.monotonic_sec(), t0 + timedelta(seconds=440), policy)
     assert r440["remaining_sec"] == 60
     assert r440["warnings"] == [60]
+
+def test_app_group_budget_enforces_games_keeps_study_and_resets_midnight(tmp_path):
+    game = ProcessSnapshot(pid=10, process_name="roblox.exe", executable_path=None)
+    study = ProcessSnapshot(pid=20, process_name="code.exe", executable_path=None)
+    state = {"fg": game, "idle": 0.0}
+    killed: list[int] = []
+    inspector = SimpleNamespace(
+        get_foreground_process=lambda: state["fg"],
+        list_running_processes=lambda: [game, study],
+        terminate_process=lambda pid: killed.append(pid),
+    )
+    monitor = SimpleNamespace(is_session_locked=lambda: False, get_idle_seconds=lambda: state["idle"])
+    clock, store, parent_id = FakeClock(), LocalStateStore(tmp_path / "agent_state.db"), uuid4()
+    store.init_schema()
+    policy = _make_policy(weekday_sec=3600)
+    policy.app_rules = []
+    runtime = AgentRuntime(
+        clock=clock, transport=FakeTransport(), store=store,
+        process_inspector=inspector, session_monitor=monitor,
+        app_group_budgets={
+            "games": {"limit_sec": 30, "apps": ["C:\\Games\\Roblox.exe"], "reason": "Hết giờ chơi game", "set_by": parent_id},
+            "study": {"limit_sec": None, "apps": ["code.exe"]},
+        },
+    )
+    runtime.time_tracker.sync_server_time(datetime(2026, 12, 4, 23, 58, 0, tzinfo=timezone.utc))
+    runtime.apply_policy(policy)
+
+    for step_sec, idle_sec in ((0, 0.0), (30, 300.0)):
+        clock.advance(step_sec)
+        state["idle"] = idle_sec
+        runtime.record_ui_presence(True)
+        runtime.tick()
+    assert killed == [] and runtime.group_budget_tracker.remaining_group_sec("games") == 30
+
+    clock.advance(30)
+    state["idle"] = 0.0
+    runtime.record_ui_presence(True)
+    runtime.tick()
+    status = runtime.get_tray_status()
+    assert killed == [10] and status.reason == "Hết giờ chơi game" and status.set_by == parent_id
+    assert runtime.group_budget_tracker.remaining_group_sec("study") is None
+    batch = store.dequeue_pending_batch(limit=10)
+    assert batch is not None and any(i.event.type == EventType.BLOCKED_APP and i.event.subject == "roblox.exe" and i.event.duration_sec == 0 for i in batch.items)
+
+    state["fg"] = study
+    clock.advance(90)
+    runtime.record_ui_presence(True)
+    runtime.tick()
+    assert runtime.group_budget_tracker.remaining_group_sec("games") == 30
+
+    runtime.set_app_group_budgets(None)
+    runtime.set_app_group_budgets({"games": {"limit_sec": 30, "apps": ["roblox.exe"]}})
+    state["fg"] = game
+    clock.advance(120)
+    runtime.record_ui_presence(True)
+    runtime.tick()
+    assert runtime.group_budget_tracker.remaining_group_sec("games") == 30

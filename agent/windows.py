@@ -473,10 +473,106 @@ class WindowsWorkstationLocker(WorkstationLocker):
         if not user32.LockWorkStation():
             raise OSError("LockWorkStation thất bại")
 
+def _filter_ipv4(ips: tuple[str, ...]) -> tuple[str, ...]:
+    result: list[str] = []
+    for raw_ip in ips:
+        parsed = ipaddress.ip_address(raw_ip.strip())
+        if isinstance(parsed, ipaddress.IPv4Address):
+            result.append(str(parsed))
+    return tuple(result)
+
+def _build_blocked_ipv4_ranges(allowed_remote_ips: tuple[str, ...] = ()) -> str:
+    remaining = [ipaddress.IPv4Network("0.0.0.0/0")]
+    exclusions = [ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv4Network("127.0.0.0/8")]
+    for ip_str in _filter_ipv4(allowed_remote_ips):
+        exclusions.append(ipaddress.IPv4Network(f"{ip_str}/32"))
+    for excl in exclusions:
+        next_remaining: list[ipaddress.IPv4Network] = []
+        for net in remaining:
+            if excl.subnet_of(net):
+                if net != excl:
+                    next_remaining.extend(net.address_exclude(excl))
+            elif not net.subnet_of(excl):
+                next_remaining.append(net)
+        remaining = next_remaining
+    return ",".join(str(net) for net in ipaddress.collapse_addresses(remaining))
+
+class WindowsDnsGuard:
+    def __init__(self, allowed_remote_ips: tuple[str, ...] = (), command_runner=None, rule_prefix: str = "OGK_DNS_Guard") -> None:
+        self.allowed_remote_ips = _filter_ipv4(allowed_remote_ips)
+        self._runner = command_runner
+        self.rule_prefix = rule_prefix
+
+    def _run_cmd(self, args: list[str]) -> str:
+        if self._runner is not None:
+            return str(self._runner(args) or "")
+        completed = subprocess.run(args, capture_output=True, text=True, check=True, timeout=15)
+        return completed.stdout
+
+    def enable_outbound_dns_guard(self, allowed_remote_ips: tuple[str, ...] | None = None) -> None:
+        allowed = self.allowed_remote_ips if allowed_remote_ips is None else allowed_remote_ips
+        remote_ips = _build_blocked_ipv4_ranges(allowed)
+        self.disable_outbound_dns_guard()
+        try:
+            for proto in ("UDP", "TCP"):
+                self._run_cmd([
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={self.rule_prefix}_{proto}_53",
+                    "dir=out", "action=block", f"protocol={proto}",
+                    "remoteport=53", f"remoteip={remote_ips}", "profile=any",
+                ])
+        except Exception:
+            self.disable_outbound_dns_guard()
+            raise
+
+    def disable_outbound_dns_guard(self) -> None:
+        for proto in ("UDP", "TCP"):
+            try:
+                self._run_cmd([
+                    "netsh", "advfirewall", "firewall", "delete", "rule",
+                    f"name={self.rule_prefix}_{proto}_53",
+                ])
+            except Exception:
+                pass
+
+    def detect_manual_dns_change(self, expected_host: str = "127.0.0.1") -> list[dict]:
+        expected = _validate_ipv4(expected_host)
+        script = (
+            "$res = @(); "
+            "foreach ($a in Get-NetAdapter | Where-Object { $_.Status -eq 'Up' }) { "
+            "$svrs = @(Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 "
+            "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses); "
+            "$res += [pscustomobject]@{ interface_index = [int]$a.ifIndex; alias = [string]$a.Name; "
+            "servers = $svrs } }; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        raw = self._run_cmd(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]).strip()
+        if not raw:
+            return []
+        parsed = json.loads(raw)
+        if not parsed:
+            return []
+        items = parsed if isinstance(parsed, list) else [parsed]
+        drifted: list[dict] = []
+        for item in items:
+            raw_svrs = item.get("servers") or []
+            if isinstance(raw_svrs, str):
+                raw_svrs = [raw_svrs]
+            servers = [_validate_ipv4(s) for s in raw_svrs if s]
+            if servers != [expected]:
+                drifted.append({
+                    "interface_index": int(item["interface_index"]),
+                    "alias": str(item.get("alias", "")),
+                    "servers": servers,
+                })
+        return drifted
+
 class WindowsDnsConfigManager(DnsAdapterManager):
-    def __init__(self, snapshot_path: Path, command_runner=None) -> None:
+    def __init__(self, snapshot_path: Path, command_runner=None, dns_guard: WindowsDnsGuard | None = None) -> None:
         self.snapshot_path = Path(snapshot_path)
         self._runner = command_runner
+        self.dns_guard = dns_guard
+        self._lock = threading.RLock()
 
     def _run_cmd(self, args: list[str]) -> str:
         if self._runner is not None:
@@ -504,6 +600,8 @@ class WindowsDnsConfigManager(DnsAdapterManager):
         if not raw:
             return []
         parsed = json.loads(raw)
+        if not parsed:
+            return []
         items = parsed if isinstance(parsed, list) else [parsed]
         adapters: list[dict] = []
         for item in items:
@@ -539,60 +637,89 @@ class WindowsDnsConfigManager(DnsAdapterManager):
         return adapters
 
     def snapshot_dns_config(self) -> None:
-        if self._load_snapshot() is not None:
-            return
-        adapters = self._query_active_adapters()
-        if not adapters:
-            return
-        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"schema_version": "1.0", "adapters": adapters}, indent=2)
-        tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
-        tmp_path.write_text(payload + "\n", encoding="utf-8")
-        os.replace(tmp_path, self.snapshot_path)
+        with self._lock:
+            if self._load_snapshot() is not None:
+                return
+            adapters = self._query_active_adapters()
+            if not adapters:
+                return
+            self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"schema_version": "1.0", "adapters": adapters}, indent=2)
+            tmp_path = self.snapshot_path.with_name(self.snapshot_path.name + ".tmp")
+            tmp_path.write_text(payload + "\n", encoding="utf-8")
+            os.replace(tmp_path, self.snapshot_path)
 
     def apply_local_dns(self, host: str = "127.0.0.1") -> None:
         target_ip = _validate_ipv4(host)
-        if self._load_snapshot() is None:
-            self.snapshot_dns_config()
-        adapters = self._load_snapshot() or []
-        try:
-            for ad in adapters:
-                idx = int(ad["interface_index"])
-                self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{target_ip}')")
-        except Exception:
-            self.rollback_dns_config()
-            raise
-        try:
-            self._run_cmd(["ipconfig", "/flushdns"])
-        except Exception:
-            pass
+        with self._lock:
+            if self._load_snapshot() is None:
+                self.snapshot_dns_config()
+            adapters = self._load_snapshot() or []
+            try:
+                for ad in adapters:
+                    idx = int(ad["interface_index"])
+                    self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{target_ip}')")
+                if adapters and self.dns_guard is not None:
+                    self.dns_guard.enable_outbound_dns_guard()
+            except Exception:
+                self.rollback_dns_config()
+                raise
+            try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
 
     def rollback_dns_config(self) -> None:
-        adapters = self._load_snapshot()
-        if adapters is None:
-            return
         errors: list[Exception] = []
-        for ad in adapters:
+        with self._lock:
+            if self.dns_guard is not None:
+                self.dns_guard.disable_outbound_dns_guard()
+            adapters = self._load_snapshot()
+            if adapters is None:
+                return
+            for ad in adapters:
+                try:
+                    idx = int(ad["interface_index"])
+                    guard = f"if (Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue)"
+                    if ad.get("mode") == "static" and ad.get("servers"):
+                        ips = ",".join(f"'{_validate_ipv4(s)}'" for s in ad["servers"])
+                        self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ({ips}) }}")
+                    else:
+                        self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses }}")
+                except Exception as exc:
+                    errors.append(exc)
             try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
+            if errors:
+                raise errors[0]
+            try:
+                self.snapshot_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def reconcile_dns_if_changed(self, expected_host: str = "127.0.0.1") -> list[dict]:
+        with self._lock:
+            snapshot = self._load_snapshot()
+            if self.dns_guard is None or snapshot is None:
+                return []
+            expected = _validate_ipv4(expected_host)
+            tracked = {int(ad["interface_index"]) for ad in snapshot}
+            drifted = [
+                ad for ad in self.dns_guard.detect_manual_dns_change(expected)
+                if int(ad["interface_index"]) in tracked
+            ]
+            if not drifted:
+                return []
+            for ad in drifted:
                 idx = int(ad["interface_index"])
-                guard = f"if (Get-NetAdapter -InterfaceIndex {idx} -ErrorAction SilentlyContinue)"
-                if ad.get("mode") == "static" and ad.get("servers"):
-                    ips = ",".join(f"'{_validate_ipv4(s)}'" for s in ad["servers"])
-                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ({ips}) }}")
-                else:
-                    self._ps(f"{guard} {{ Set-DnsClientServerAddress -InterfaceIndex {idx} -ResetServerAddresses }}")
-            except Exception as exc:
-                errors.append(exc)
-        try:
-            self._run_cmd(["ipconfig", "/flushdns"])
-        except Exception:
-            pass
-        if errors:
-            raise errors[0]
-        try:
-            self.snapshot_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+                self._ps(f"Set-DnsClientServerAddress -InterfaceIndex {idx} -ServerAddresses ('{expected}')")
+            try:
+                self._run_cmd(["ipconfig", "/flushdns"])
+            except Exception:
+                pass
+            return drifted
 
 def resolve_session_user_sid(session_id: int) -> str:
     try:
@@ -874,7 +1001,19 @@ class WindowsScmBackend:
 
     def remove_service(self, name: str) -> None:
         import win32serviceutil
-        win32serviceutil.RemoveService(name)
+        try:
+            win32serviceutil.RemoveService(name)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) != 1060:
+                raise
+
+def is_process_admin() -> bool:
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 def install_service(config=None, acl_manager=None, scm_backend=None, runner=None) -> None:
     from agent.service import install_service as _install
@@ -886,9 +1025,14 @@ def start_service(service_name: str = "OpenGuardKidsAgent", scm_backend=None) ->
     _start(service_name=service_name, scm_backend=scm_backend)
 
 
-def uninstall_service(config=None, dns_manager=None, scm_backend=None) -> None:
+def uninstall_service(config=None, dns_manager=None, scm_backend=None, dns_guard=None) -> None:
     from agent.service import uninstall_service as _uninstall
-    _uninstall(config=config, dns_manager=dns_manager, scm_backend=scm_backend)
+    _uninstall(config=config, dns_manager=dns_manager, scm_backend=scm_backend, dns_guard=dns_guard)
+
+
+def authorized_uninstall(config=None, **kwargs) -> dict:
+    from agent.service import authorized_uninstall as _auth_uninstall
+    return _auth_uninstall(config=config, **kwargs)
 
 
 _WIN32_SERVICE_CLASS = None

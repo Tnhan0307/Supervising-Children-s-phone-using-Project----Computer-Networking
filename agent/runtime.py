@@ -1,9 +1,11 @@
 from datetime import datetime, timedelta, timezone
+import math
+from pathlib import Path
 import time
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from agent.app_monitor import AppRuleEvaluator, ForegroundUsageTracker
+from agent.app_monitor import AppRuleEvaluator, ForegroundUsageTracker, normalize_exe_basename
 from agent.config import ProcessInspector, SessionMonitor, WorkstationLocker
 from agent.crypto import PolicyVerifier
 from agent.offline import LocalStateStore
@@ -252,14 +254,164 @@ class QuotaTracker:
         return self._expired_offline
 
 
+class AppGroupBudgetTracker:
+    """Theo dõi hạn mức ngày độc lập cho từng nhóm ứng dụng."""
+    def __init__(self, group_budgets: dict | None = None) -> None:
+        self.local_day: str | None = None
+        self._last_monotonic_sec: float | None = None
+        self._groups: dict[str, dict] = {}
+        self._used_sec: dict[str, float] = {}
+        if group_budgets:
+            self.configure(group_budgets)
+
+    def configure(self, group_budgets: dict | None) -> None:
+        if group_budgets is None:
+            self._groups.clear()
+            self._used_sec.clear()
+            self._last_monotonic_sec = None
+            return
+        if not isinstance(group_budgets, dict):
+            raise ValueError("group_budgets phải là dict hoặc None")
+        parsed: dict[str, dict] = {}
+        for name, cfg in group_budgets.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("Tên nhóm ứng dụng không hợp lệ")
+            if not isinstance(cfg, dict):
+                raise ValueError(f"Cấu hình nhóm '{name}' phải là dict")
+            group_key = name.strip()
+            limit = cfg.get("limit_sec")
+            if limit is None:
+                limit_val: int | None = None
+            elif isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
+                raise ValueError(f"limit_sec của nhóm '{group_key}' phải >= 0 hoặc None")
+            else:
+                limit_val = int(limit)
+            raw_reason = cfg.get("reason")
+            if raw_reason is None:
+                reason = f"Đã hết hạn mức nhóm ứng dụng '{group_key}' hôm nay"
+            elif isinstance(raw_reason, str):
+                reason = raw_reason.strip() or f"Đã hết hạn mức nhóm ứng dụng '{group_key}' hôm nay"
+            else:
+                raise ValueError(f"reason của nhóm '{group_key}' phải là str hoặc None")
+            raw_set_by = cfg.get("set_by")
+            if raw_set_by is None or isinstance(raw_set_by, UUID):
+                set_by: UUID | None = raw_set_by
+            elif isinstance(raw_set_by, str):
+                set_by = UUID(raw_set_by)
+            else:
+                raise ValueError(f"set_by của nhóm '{group_key}' phải là UUID hoặc None")
+            apps: set[str] = set()
+            for raw_app in cfg.get("apps") or ():
+                apps.add(normalize_exe_basename(raw_app))
+            hashes: set[str] = set()
+            for raw_hash in cfg.get("sha256") or ():
+                digest = str(raw_hash).strip().lower()
+                if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                    raise ValueError(f"sha256 không hợp lệ trong nhóm '{group_key}'")
+                hashes.add(digest)
+            parsed[group_key] = {
+                "limit_sec": limit_val,
+                "apps": apps,
+                "sha256": hashes,
+                "reason": reason,
+                "set_by": set_by,
+            }
+        old_groups = self._groups
+        old_used = self._used_sec
+        self._groups = parsed
+        self._used_sec = {name: old_used.get(name, 0.0) for name in parsed}
+        if not parsed or not old_groups:
+            self._last_monotonic_sec = None
+
+    def has_groups(self) -> bool:
+        return bool(self._groups)
+
+    def uses_sha256(self) -> bool:
+        return any(group["sha256"] for group in self._groups.values())
+
+    def reset(self) -> None:
+        self.local_day = None
+        self._last_monotonic_sec = None
+        self._groups.clear()
+        self._used_sec.clear()
+
+    def resolve_group(self, process_name: str | Path | None = None, executable_sha256: str | None = None) -> str | None:
+        if not self._groups:
+            return None
+        if executable_sha256:
+            digest = executable_sha256.strip().lower()
+            for name, group in self._groups.items():
+                if digest in group["sha256"]:
+                    return name
+        if process_name:
+            try:
+                norm_name = normalize_exe_basename(process_name)
+            except ValueError:
+                return None
+            for name, group in self._groups.items():
+                if norm_name in group["apps"]:
+                    return name
+        return None
+
+    def advance_group(self, monotonic_sec: float, utc_now: datetime, tz_name: str,
+                      group_name: str | None, is_locked: bool = False, idle_sec: float = 0.0) -> None:
+        if isinstance(idle_sec, bool) or idle_sec < 0:
+            raise ValueError("idle_sec phải >= 0")
+        if self._last_monotonic_sec is not None and monotonic_sec < self._last_monotonic_sec:
+            raise ValueError("monotonic_sec không được đi lùi")
+        day_str = _ensure_utc(utc_now).astimezone(ZoneInfo(tz_name)).date().isoformat()
+        if self.local_day is None:
+            self.local_day = day_str
+        elif day_str > self.local_day:
+            self.local_day = day_str
+            for name in self._groups:
+                self._used_sec[name] = 0.0
+        delta = 0.0 if self._last_monotonic_sec is None else monotonic_sec - self._last_monotonic_sec
+        self._last_monotonic_sec = monotonic_sec
+        if not is_locked and idle_sec < IDLE_THRESHOLD_SEC and group_name is not None and group_name in self._groups:
+            self._used_sec[group_name] = self._used_sec.get(group_name, 0.0) + delta
+
+    def remaining_group_sec(self, group_name: str) -> int | None:
+        if group_name not in self._groups:
+            raise KeyError(group_name)
+        limit = self._groups[group_name]["limit_sec"]
+        if limit is None:
+            return None
+        return max(0, limit - int(self._used_sec.get(group_name, 0.0)))
+
+    def evaluate_group_limit(self, process_name: str | Path | None = None,
+                             executable_sha256: str | None = None) -> dict | None:
+        group_name = self.resolve_group(process_name=process_name, executable_sha256=executable_sha256)
+        if group_name is None:
+            return None
+        group = self._groups[group_name]
+        used = self._used_sec.get(group_name, 0.0)
+        limit = group["limit_sec"]
+        if limit is None:
+            remaining: int | None = None
+            exceeded = False
+        else:
+            remaining = max(0, limit - int(used))
+            exceeded = used >= limit
+        return {
+            "group": group_name,
+            "used_sec": used,
+            "limit_sec": limit,
+            "remaining_sec": remaining,
+            "exceeded": exceeded,
+            "reason": group["reason"],
+            "set_by": group["set_by"],
+        }
+
+
 class AgentRuntime:
     """Bộ điều phối: policy, command ledger, vòng lặp tick, watchdog UI và fail-open."""
-
     def __init__(self, clock: Clock, transport: DeviceTransport, store: LocalStateStore | None = None,
                  verifier: PolicyVerifier | None = None, process_inspector: ProcessInspector | None = None,
                  session_monitor: SessionMonitor | None = None, workstation_locker: WorkstationLocker | None = None,
                  on_policy_updated=None, on_stop_enforcement=None,
-                 device_id: UUID | None = None, child_id: UUID | None = None, wall_clock_fn=None) -> None:
+                 device_id: UUID | None = None, child_id: UUID | None = None, wall_clock_fn=None,
+                 app_group_budgets: dict | None = None) -> None:
         self.clock = clock
         self.transport = transport
         self.store = store
@@ -288,6 +440,7 @@ class AgentRuntime:
 
         self.time_tracker = TimeAnchorTracker(clock, wall_clock_fn=wall_clock_fn)
         self.quota_tracker = QuotaTracker()
+        self.group_budget_tracker = AppGroupBudgetTracker(app_group_budgets)
         self.app_evaluator = AppRuleEvaluator()
         self.usage_tracker = ForegroundUsageTracker()
         if self.store is not None and self.store.db_path.exists():
@@ -426,10 +579,17 @@ class AgentRuntime:
             self._last_reason = None
             self._last_set_by = None
             self.quota_tracker = QuotaTracker()
+            self.group_budget_tracker.reset()
             self.usage_tracker = ForegroundUsageTracker()
+
+    def set_app_group_budgets(self, group_budgets: dict | None) -> None:
+        self.group_budget_tracker.configure(group_budgets)
 
     def apply_policy(self, policy: Policy) -> None:
         self.policy = policy
+        raw_groups = getattr(policy, "app_group_budgets", None)
+        if raw_groups is not None:
+            self.group_budget_tracker.configure(raw_groups)
         if self.device_id is None:
             self.device_id = policy.device_id
         if self.child_id is None:
@@ -625,6 +785,10 @@ class AgentRuntime:
         q_state = self.quota_tracker.advance(now_mono, now_utc, self.policy, is_locked=is_locked, idle_sec=idle_sec, extra_allowance_sec=extra_sec)
 
         if q_state["expired_offline"]:
+            if self.group_budget_tracker.has_groups():
+                self.group_budget_tracker.advance_group(
+                    now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=True, idle_sec=idle_sec,
+                )
             was_active = self._enforcement_active
             self._enforcement_active = False
             self.agent_state = "ready"
@@ -645,6 +809,10 @@ class AgentRuntime:
         was_locked = self.agent_state == "locked"
         effective_lock = self._manual_locked or q_state["should_lock"]
         if effective_lock:
+            if self.group_budget_tracker.has_groups():
+                self.group_budget_tracker.advance_group(
+                    now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=True, idle_sec=idle_sec,
+                )
             events.extend(self.usage_tracker.flush_active_segment(now_utc, self.policy))
             self.agent_state = "locked"
             if not self._manual_locked:
@@ -667,6 +835,17 @@ class AgentRuntime:
                 self._last_set_by = None
             if self.process_inspector is not None and not is_locked and idle_sec < IDLE_THRESHOLD_SEC:
                 fg = self.process_inspector.get_foreground_process()
+                if self.group_budget_tracker.has_groups():
+                    fg_group = None
+                    if fg is not None:
+                        fg_hash = self.app_evaluator.resolve_sha256(fg) if self.group_budget_tracker.uses_sha256() else None
+                        fg_group = self.group_budget_tracker.resolve_group(
+                            process_name=fg.process_name or fg.executable_path,
+                            executable_sha256=fg_hash,
+                        )
+                    self.group_budget_tracker.advance_group(
+                        now_mono, now_utc, self.policy.schedule.timezone, fg_group, is_locked=False, idle_sec=idle_sec,
+                    )
                 try:
                     running = self.process_inspector.list_running_processes()
                 except NotImplementedError:
@@ -690,12 +869,37 @@ class AgentRuntime:
                         self._last_set_by = blocked_rule.set_by
                         if fg is not None and snap.pid == fg.pid:
                             fg_blocked = True
+                        continue
+                    if self.group_budget_tracker.has_groups():
+                        snap_hash = self.app_evaluator.resolve_sha256(snap) if self.group_budget_tracker.uses_sha256() else None
+                        group_res = self.group_budget_tracker.evaluate_group_limit(
+                            process_name=snap.process_name or snap.executable_path,
+                            executable_sha256=snap_hash,
+                        )
+                        if group_res is not None and group_res["exceeded"]:
+                            try:
+                                self.process_inspector.terminate_process(snap.pid)
+                            except OSError:
+                                pass
+                            events.append(self.usage_tracker.build_blocked_app_event(snap, now_utc, self.policy))
+                            self._last_reason = group_res["reason"]
+                            self._last_set_by = group_res["set_by"]
+                            if fg is not None and snap.pid == fg.pid:
+                                fg_blocked = True
                 if fg_blocked:
                     events.extend(self.usage_tracker.flush_active_segment(now_utc, self.policy))
                 else:
                     events.extend(self.usage_tracker.on_sample(fg, now_utc, self.policy))
             elif is_locked or idle_sec >= IDLE_THRESHOLD_SEC:
+                if self.group_budget_tracker.has_groups():
+                    self.group_budget_tracker.advance_group(
+                        now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=is_locked, idle_sec=idle_sec,
+                    )
                 events.extend(self.usage_tracker.on_idle_or_lock(now_utc, self.policy))
+            elif self.group_budget_tracker.has_groups():
+                self.group_budget_tracker.advance_group(
+                    now_mono, now_utc, self.policy.schedule.timezone, None, is_locked=False, idle_sec=idle_sec,
+                )
 
         self._enqueue_events(events)
         self._save_checkpoint()

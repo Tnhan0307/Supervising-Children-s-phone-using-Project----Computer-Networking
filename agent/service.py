@@ -1,9 +1,11 @@
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import getpass
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import platform
 import socket
@@ -22,12 +24,14 @@ from agent.windows import (
     WindowsAclManager,
     WindowsDPAPIProtector,
     WindowsDnsConfigManager,
+    WindowsDnsGuard,
     WindowsNamedPipeListener,
     WindowsPipeSecurity,
     WindowsProcessInspector,
     WindowsScmBackend,
     WindowsSessionMonitor,
     WindowsWorkstationLocker,
+    is_process_admin,
     resolve_session_user_sid,
 )
 from shared.models import DeviceCredentials, EnrollmentInput
@@ -35,6 +39,9 @@ from shared.models import DeviceCredentials, EnrollmentInput
 SERVICE_NAME = "OpenGuardKidsAgent"
 SERVICE_DISPLAY_NAME = "OpenGuard Kids Agent"
 ENROLL_HANDOFF_ENTROPY = b"OpenGuardKids-Enroll-Handoff-v1"
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 def _load_default_dns_proxy(config: AgentConfig) -> DnsProxyController | None:
     try:
@@ -178,7 +185,8 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
                          startup_ui_timeout_sec: float = 10.0,
                          protector: SecretProtector | None = None,
                          fallback_protector: SecretProtector | None = None,
-                         require_pin: bool = True) -> AgentServiceRunner:
+                         require_pin: bool = True,
+                         enable_dns_guard: bool = False) -> AgentServiceRunner:
 
     store = LocalStateStore(config.db_path)
     store.init_schema()
@@ -224,8 +232,9 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
         peer_authenticator=pipe_security,
     )
     active_dns_proxy = dns_proxy if dns_proxy is not None else _load_default_dns_proxy(config)
+    dns_guard = WindowsDnsGuard(allowed_remote_ips=config.upstream_dns) if enable_dns_guard else None
     dns_adapter = (
-        WindowsDnsConfigManager(config.dns_snapshot_path)
+        WindowsDnsConfigManager(config.dns_snapshot_path, dns_guard=dns_guard)
         if (apply_os_dns and active_dns_proxy is not None)
         else None
     )
@@ -303,6 +312,7 @@ class OpenGuardKidsService:
                     else:
                         self._runner = build_service_runner(
                             AgentConfig.from_env(require_pin=True), apply_os_dns=True, require_pin=True,
+                            enable_dns_guard=_env_flag("OGK_ENABLE_DNS_GUARD"),
                         )
                 if self._stop_requested:
                     self._runner.request_stop()
@@ -347,7 +357,7 @@ def install_service(config: AgentConfig | None = None, acl_manager=None, scm_bac
 def start_service(service_name: str = SERVICE_NAME, scm_backend=None) -> None:
     (scm_backend or WindowsScmBackend()).start_service(service_name)
 
-def uninstall_service(config: AgentConfig | None = None, dns_manager=None, scm_backend=None) -> None:
+def uninstall_service(config: AgentConfig | None = None, dns_manager=None, scm_backend=None, dns_guard=None) -> None:
     cfg = config or AgentConfig.from_env()
     scm = scm_backend or WindowsScmBackend()
     try:
@@ -357,8 +367,57 @@ def uninstall_service(config: AgentConfig | None = None, dns_manager=None, scm_b
             pass
         scm.remove_service(SERVICE_NAME)
     finally:
-        (dns_manager or WindowsDnsConfigManager(cfg.dns_snapshot_path)).rollback_dns_config()
-        _append_local_audit_log(cfg.data_dir, "uninstall_service", SERVICE_NAME)
+        try:
+            if dns_manager is not None:
+                try:
+                    dns_manager.rollback_dns_config()
+                finally:
+                    if dns_guard is not None:
+                        dns_guard.disable_outbound_dns_guard()
+            else:
+                WindowsDnsConfigManager(cfg.dns_snapshot_path, dns_guard=dns_guard or WindowsDnsGuard()).rollback_dns_config()
+        finally:
+            _append_local_audit_log(cfg.data_dir, "uninstall_service", SERVICE_NAME)
+
+def authorized_uninstall(config: AgentConfig | None = None, *, username: str | None = None,
+                         password: str | None = None, device_id: UUID | None = None,
+                         transport=None, dns_manager=None, scm_backend=None, dns_guard=None,
+                         require_pin: bool = True, input_fn=None, password_fn=None,
+                         is_admin_fn=None) -> dict:
+    """Xác thực phụ huynh, thu hồi thiết bị phía server."""
+
+    cfg = config or AgentConfig.from_env(require_pin=require_pin)
+    admin_check = is_admin_fn if is_admin_fn is not None else (is_process_admin if scm_backend is None and dns_manager is None else None)
+    if admin_check is not None and not admin_check():
+        raise PermissionError("Cần chạy PowerShell bằng quyền Administrator để gỡ cài đặt")
+
+    dev_id = device_id if device_id is not None else _read_device_id(cfg.device_public_path)
+    raw_user = username if username is not None else (input_fn or input)("Tài khoản phụ huynh: ")
+    raw_pass = password if password is not None else (password_fn or getpass.getpass)("Mật khẩu phụ huynh: ")
+    clean_user = raw_user.strip() if isinstance(raw_user, str) else ""
+    if not clean_user or not isinstance(raw_pass, str) or not raw_pass:
+        raise ValueError("Cần nhập đầy đủ tài khoản và mật khẩu phụ huynh")
+
+    active_transport = transport or HttpDeviceTransport(cfg, require_pin=require_pin)
+    res = active_transport.revoke_device_as_parent(dev_id, clean_user, raw_pass)
+    done = asyncio.run(res) if inspect.isawaitable(res) else res
+    if not getattr(done, "completed", False):
+        raise RuntimeError("Server chưa xác nhận thu hồi thiết bị")
+
+    uninstall_service(cfg, dns_manager=dns_manager, scm_backend=scm_backend, dns_guard=dns_guard)
+    for target in (
+        cfg.db_path,
+        cfg.db_path.with_name(cfg.db_path.name + "-wal"),
+        cfg.db_path.with_name(cfg.db_path.name + "-shm"),
+        cfg.device_public_path,
+        cfg.dns_snapshot_path,
+    ):
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _append_local_audit_log(cfg.data_dir, "authorized_uninstall", f"device_id={dev_id} actor={clean_user}")
+    return {"revoked": True, "uninstalled": True, "device_id": str(dev_id)}
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m agent.service")
@@ -373,12 +432,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_fg = sub.add_parser("run-foreground", help="Chạy trực tiếp để test/harness (mặc định không đổi DNS)")
     p_fg.add_argument("--apply-os-dns", action="store_true")
+    p_fg.add_argument("--enable-dns-guard", action="store_true")
     p_fg.add_argument("--ui-timeout", type=float, default=10.0)
     p_fg.add_argument("--require-pin", action="store_true")
 
     sub.add_parser("install-service", help="Khóa ACL, đăng ký service LocalSystem và cấu hình SCM Recovery")
     sub.add_parser("start-service", help="Khởi động Windows Service")
     sub.add_parser("uninstall-service", help="Dừng, gỡ Windows Service và hoàn nguyên DNS")
+    p_auth_un = sub.add_parser("authorized-uninstall", help="Xác thực phụ huynh, thu hồi thiết bị, gỡ dịch vụ và dọn dữ liệu")
+    p_auth_un.add_argument("--username", default=None)
+    p_auth_un.add_argument("--require-pin", action="store_true")
     sub.add_parser("rollback-dns", help="Khôi phục khẩn cấp DNS về bản gốc")
 
     args = parser.parse_args(argv)
@@ -391,10 +454,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "run-foreground":
         cfg = AgentConfig.from_env(require_pin=args.require_pin)
-        runner = build_service_runner(
-            cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
-            require_pin=args.require_pin,
-        )
+        if args.enable_dns_guard:
+            runner = build_service_runner(
+                cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
+                require_pin=args.require_pin, enable_dns_guard=True,
+            )
+        else:
+            runner = build_service_runner(
+                cfg, apply_os_dns=args.apply_os_dns, startup_ui_timeout_sec=args.ui_timeout,
+                require_pin=args.require_pin,
+            )
         runner.run()
         return 0
     if args.command == "install-service":
@@ -406,9 +475,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "uninstall-service":
         uninstall_service(AgentConfig.from_env())
         return 0
+    if args.command == "authorized-uninstall":
+        cfg = AgentConfig.from_env(require_pin=args.require_pin)
+        authorized_uninstall(cfg, username=args.username, require_pin=args.require_pin)
+        return 0
     if args.command == "rollback-dns":
         cfg = AgentConfig.from_env()
-        WindowsDnsConfigManager(cfg.dns_snapshot_path).rollback_dns_config()
+        try:
+            WindowsDnsConfigManager(cfg.dns_snapshot_path).rollback_dns_config()
+        finally:
+            WindowsDnsGuard().disable_outbound_dns_guard()
         return 0
     return 1
 

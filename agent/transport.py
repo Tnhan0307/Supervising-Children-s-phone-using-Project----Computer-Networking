@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import http.client
+from http.cookies import SimpleCookie
 import inspect
 import json
 import os
@@ -22,7 +23,7 @@ from shared.models import (
     ActivityReport, AuditPage, BatchReceipt, ChildRequest, ChildRequestInput,
     Command, CommandAck, DeletionAck, Device, DeviceCredentials, Done,
     EnrollmentInput, EventBatch, HeartbeatInput, HeartbeatOutput,
-    RefreshInput, ReportRange, SignedPolicy,
+    LoginInput, ParentSession, RefreshInput, ReportRange, Role, SignedPolicy,
 )
 
 HTTP_TIMEOUT_SEC = 10.0
@@ -87,6 +88,20 @@ def _parse_retry_after(raw: str | None) -> float | None:
         return None
     return max(0.0, min(value, 60.0))
 
+def _extract_cookie(raw_set_cookie: str | None, name: str = "ogk_session") -> str | None:
+    if not raw_set_cookie:
+        return None
+    found: str | None = None
+    for line in raw_set_cookie.splitlines():
+        jar = SimpleCookie()
+        try:
+            jar.load(line)
+        except Exception:
+            continue
+        if name in jar:
+            found = jar[name].value
+    return found or None
+
 class HttpDeviceTransport:
     """Client HTTPS (TLS 1.2+ pinned)."""
     def __init__(self, config: AgentConfig, store=None, secret_box=None,
@@ -134,7 +149,11 @@ class HttpDeviceTransport:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             raw_body = resp.read()
-            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            raw_headers = resp.getheaders()
+            resp_headers = {k.lower(): v for k, v in raw_headers}
+            set_cookies = [v for k, v in raw_headers if k.lower() == "set-cookie"]
+            if set_cookies:
+                resp_headers["set-cookie"] = "\n".join(set_cookies)
             return resp.status, resp_headers, raw_body
         finally:
             conn.close()
@@ -175,8 +194,11 @@ class HttpDeviceTransport:
 
     async def _request_json(self, method: str, path: str, body_bytes: bytes | None = None,
                             auth_mode: str = "device", idempotency_key: str | None = None,
-                            allow_refresh: bool = True) -> dict:
-        if self.revoked:
+                            allow_refresh: bool = True,
+                            extra_headers: dict[str, str] | None = None,
+                            out_headers: dict[str, str] | None = None,
+                            retry: bool = True) -> dict:
+        if self.revoked and auth_mode in {"device", "reader"}:
             raise DeviceRevokedError("Thiết bị đã bị thu hồi", status_code=410, error_code="DEVICE_REVOKED")
 
         if (
@@ -193,7 +215,7 @@ class HttpDeviceTransport:
         if method == "POST" and idem_key is None:
             idem_key = str(uuid4())
 
-        max_attempts = len(self.backoff_sec) + 1
+        max_attempts = (len(self.backoff_sec) + 1) if retry else 1
         last_exc: Exception | None = None
         for attempt in range(max_attempts):
             headers = {"Accept": "application/json"}
@@ -207,6 +229,8 @@ class HttpDeviceTransport:
                     raise TransportError("Thiếu access_token để gọi API thiết bị", status_code=401, error_code="MISSING_TOKEN")
                 used_token = self.access_token
                 headers["Authorization"] = f"Bearer {used_token}"
+            if extra_headers:
+                headers.update(extra_headers)
 
             try:
                 status, resp_headers, raw_body = await asyncio.to_thread(self._send_once_sync, method, path, headers, body_bytes)
@@ -216,13 +240,15 @@ class HttpDeviceTransport:
                 raise TransportError(f"Xác minh chứng chỉ TLS thất bại: {exc}", error_code="TLS_CERT_ERROR") from exc
             except (OSError, http.client.HTTPException, TimeoutError) as exc:
                 last_exc = exc
-                if attempt >= len(self.backoff_sec):
+                if attempt >= max_attempts - 1:
                     break
                 delay = self.backoff_sec[attempt] + float(self._jitter_fn())
                 await self._sleep_delay(delay)
                 continue
 
             if 200 <= status < 300:
+                if out_headers is not None:
+                    out_headers.update(resp_headers)
                 if not raw_body:
                     return {}
                 try:
@@ -241,14 +267,16 @@ class HttpDeviceTransport:
                     return await self._request_json(
                         method, path, body_bytes=body_bytes, auth_mode=auth_mode,
                         idempotency_key=idem_key, allow_refresh=False,
+                        extra_headers=extra_headers, out_headers=out_headers, retry=retry,
                     )
-                raise TransportError("Xác thực thiết bị thất bại (401)", status_code=401, error_code=err_code or "UNAUTHORIZED")
+                msg = "Xác thực thất bại (401)" if auth_mode == "public" else "Xác thực thiết bị thất bại (401)"
+                raise TransportError(msg, status_code=401, error_code=err_code or "UNAUTHORIZED")
 
             if status in {403, 404, 409, 422}:
                 raise TransportError(f"Server từ chối yêu cầu ({status})", status_code=status, error_code=err_code)
 
             if status == 429:
-                if attempt >= len(self.backoff_sec):
+                if attempt >= max_attempts - 1:
                     raise TransportError("Bị giới hạn tần suất (429)", status_code=429, error_code=err_code or "RATE_LIMITED")
                 retry_after = _parse_retry_after(resp_headers.get("retry-after"))
                 delay = retry_after if retry_after is not None else (self.backoff_sec[attempt] + float(self._jitter_fn()))
@@ -256,7 +284,7 @@ class HttpDeviceTransport:
                 continue
 
             if 500 <= status < 600:
-                if attempt >= len(self.backoff_sec):
+                if attempt >= max_attempts - 1:
                     raise TransportError(f"Lỗi máy chủ ({status})", status_code=status, error_code=err_code)
                 retry_after = _parse_retry_after(resp_headers.get("retry-after")) if status == 503 else None
                 delay = retry_after if retry_after is not None else (self.backoff_sec[attempt] + float(self._jitter_fn()))
@@ -377,6 +405,51 @@ class HttpDeviceTransport:
             params["cursor"] = cursor
         raw = await self._request_json("GET", f"/api/v1/children/{child_id}/audit?{urlencode(params)}", auth_mode="reader")
         return AuditPage.model_validate(raw)
+
+    async def revoke_device_as_parent(self, device_id: UUID, username: str, password: str,
+                                      idempotency_key: UUID | str | None = None) -> Done:
+        try:
+            login_in = LoginInput(username=username.strip(), password=password)
+        except ValidationError as exc:
+            raise ValueError("Tài khoản hoặc mật khẩu phụ huynh không hợp lệ") from exc
+
+        login_body = json.dumps({
+            "schema_version": "1.0",
+            "username": login_in.username,
+            "password": login_in.password.get_secret_value(),
+        }).encode("utf-8")
+        login_headers: dict[str, str] = {}
+        raw_login = await self._request_json(
+            "POST", "/api/v1/auth/login", body_bytes=login_body, auth_mode="public",
+            allow_refresh=False, out_headers=login_headers,
+        )
+        session = ParentSession.model_validate(raw_login)
+        cookie_val = _extract_cookie(login_headers.get("set-cookie"), "ogk_session")
+        if not cookie_val:
+            raise TransportError("Server không trả cookie phiên ogk_session", status_code=401, error_code="MISSING_SESSION_COOKIE")
+
+        parent_headers = {
+            "Cookie": f"ogk_session={cookie_val}",
+            "X-CSRF-Token": session.csrf_token,
+            "Origin": f"https://{self._netloc}",
+        }
+        try:
+            if session.principal.role not in {Role.PARENT, Role.ADMIN}:
+                raise TransportError("Tài khoản không có quyền phụ huynh để gỡ thiết bị", status_code=403, error_code="FORBIDDEN")
+            raw_revoke = await self._request_json(
+                "POST", f"/api/v1/devices/{device_id}/revoke", auth_mode="public",
+                idempotency_key=str(idempotency_key) if idempotency_key is not None else None,
+                allow_refresh=False, extra_headers=parent_headers,
+            )
+            return Done.model_validate(raw_revoke)
+        finally:
+            try:
+                await self._request_json(
+                    "POST", "/api/v1/auth/logout", auth_mode="public",
+                    allow_refresh=False, extra_headers=parent_headers, retry=False,
+                )
+            except Exception:
+                pass
 
 def _encode_ws_client_frame(opcode: int, payload: bytes) -> bytes:
     if len(payload) > 65536:

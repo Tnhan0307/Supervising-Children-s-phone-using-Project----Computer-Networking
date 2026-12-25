@@ -1,6 +1,8 @@
+import ipaddress
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +12,7 @@ from agent.windows import (
     WindowsAclManager,
     WindowsDPAPIProtector,
     WindowsDnsConfigManager,
+    WindowsDnsGuard,
     WindowsPipeSecurity,
     WindowsProcessInspector,
     WindowsSessionMonitor,
@@ -324,3 +327,62 @@ def test_session0_wts_idle_lock_states_and_disconnect_locker():
 
     WindowsWorkstationLocker(locker_backend=_FakeLocker0(), session_monitor=mon_idle).lock_workstation()
     assert disconnected == [1]
+
+
+def test_dns_guard_firewall_detection_and_lifo_rollback(tmp_path):
+    calls: list[list[str]] = []
+    fail_tcp = {"armed": False}
+
+    def guard_runner(args: list[str]) -> str:
+        calls.append(args)
+        if fail_tcp["armed"] and "add" in args and "protocol=TCP" in args:
+            raise RuntimeError("firewall add failed")
+        return ""
+
+    guard = WindowsDnsGuard(allowed_remote_ips=("1.1.1.1",), command_runner=guard_runner)
+    guard.enable_outbound_dns_guard()
+    add_cmds = [c for c in calls if "add" in c]
+    assert len(add_cmds) == 2
+    assert any("name=OGK_DNS_Guard_UDP_53" in c and "protocol=UDP" in c for c in add_cmds)
+    assert any("name=OGK_DNS_Guard_TCP_53" in c and "protocol=TCP" in c for c in add_cmds)
+    remote_arg = next(a for a in add_cmds[0] if a.startswith("remoteip="))
+    blocked = [ipaddress.IPv4Network(cidr) for cidr in remote_arg.split("=", 1)[1].split(",")]
+    assert not any(ipaddress.IPv4Address("127.0.0.1") in n or ipaddress.IPv4Address("1.1.1.1") in n for n in blocked)
+    assert any(ipaddress.IPv4Address("8.8.8.8") in n for n in blocked)
+
+    calls.clear()
+    fail_tcp["armed"] = True
+    with pytest.raises(RuntimeError, match="firewall add failed"):
+        guard.enable_outbound_dns_guard()
+    assert any("delete" in c and "name=OGK_DNS_Guard_UDP_53" in c for c in calls[-2:])
+
+    payload = json.dumps([
+        {"interface_index": 7, "alias": "Wi-Fi", "servers": ["127.0.0.1"]},
+        {"interface_index": 12, "alias": "Ethernet", "servers": "8.8.8.8"},
+    ])
+    assert WindowsDnsGuard(command_runner=lambda _: payload).detect_manual_dns_change("127.0.0.1") == [
+        {"interface_index": 12, "alias": "Ethernet", "servers": ["8.8.8.8"]}
+    ]
+
+    events: list[str] = []
+    backup_path = tmp_path / "dns_backup.json"
+    fake_guard = SimpleNamespace(
+        enable_outbound_dns_guard=lambda: events.append("guard.enable"),
+        disable_outbound_dns_guard=lambda: events.append("guard.disable"),
+    )
+
+    def ps_runner(args: list[str]) -> str:
+        if "ConvertTo-Json" in " ".join(args):
+            return json.dumps({"interface_index": 7, "alias": "Wi-Fi", "mode": "dhcp", "servers": ["192.168.1.1"]})
+        events.append("ps")
+        return ""
+
+    mgr = WindowsDnsConfigManager(backup_path, command_runner=ps_runner, dns_guard=fake_guard)
+    mgr.apply_local_dns("127.0.0.1")
+    assert "guard.enable" in events
+    events.clear()
+    mgr.rollback_dns_config()
+    assert events[0] == "guard.disable" and not backup_path.exists()
+    events.clear()
+    mgr.rollback_dns_config()
+    assert events == ["guard.disable"]

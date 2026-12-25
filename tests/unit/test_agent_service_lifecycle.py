@@ -6,6 +6,7 @@ import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -22,18 +23,20 @@ from agent.service import (
     AgentServiceRunner,
     OpenGuardKidsService,
     configure_scm_recovery,
+    authorized_uninstall,
     install_service,
     load_device_secrets,
     main,
     start_service,
     uninstall_service,
 )
+from agent.transport import HttpDeviceTransport, TransportError
 from agent.windows import (
     WindowsDPAPIProtector,
     WindowsNamedPipeListener,
     WindowsPipeSession,
 )
-from shared.models import DeviceCredentials, Policy, SignedPolicy
+from shared.models import DeviceCredentials, Done, Policy, SignedPolicy
 from tests.fakes import FakeClock, FakeTransport
 from tests.fixtures.examples import EXAMPLES, ID
 
@@ -460,6 +463,7 @@ def test_cli_six_subcommands_and_run_foreground_default_no_os_dns(tmp_path, monk
             calls.append(("rollback", self.path))
 
     monkeypatch.setattr("agent.service.WindowsDnsConfigManager", _FakeDns)
+    monkeypatch.setattr("agent.service.WindowsDnsGuard", lambda: type("_G", (), {"disable_outbound_dns_guard": lambda self: None})())
     assert main(["run-foreground"]) == 0
     assert main(["run-foreground", "--apply-os-dns", "--ui-timeout", "5"]) == 0
     assert main(["install-service"]) == 0
@@ -480,3 +484,49 @@ def test_cli_six_subcommands_and_run_foreground_default_no_os_dns(tmp_path, monk
     assert store.load_encrypted_secret("child_id", box) == "11111111-1111-1111-1111-111111111111"
     for mod_name in ("win32service", "win32serviceutil", "win32pipe", "win32file", "psutil"):
         assert mod_name not in sys.modules
+
+
+def test_authorized_uninstall_auth_headers_and_cleanup(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.db_path.write_bytes(b"sqlite-data")
+    cfg.device_public_path.write_text(json.dumps({"device_id": str(ID)}), encoding="utf-8")
+    cfg.dns_snapshot_path.write_text("{}", encoding="utf-8")
+
+    seen, actions, csrf_tok = [], [], "c" * 32
+    tr = HttpDeviceTransport(cfg)
+
+    def fake_send(method, path, headers, body):
+        seen.append({"path": path, "headers": {k.lower(): v for k, v in headers.items()}, "body": body})
+        if path == "/api/v1/auth/login":
+            if json.loads(body.decode("utf-8"))["password"] != "StrongPass123!":
+                return 401, {}, b'{"error":{"code":"UNAUTHORIZED","message":"bad password"}}'
+            payload = json.dumps({
+                "schema_version": "1.0",
+                "principal": {"actor_id": ID, "parent_id": ID, "role": "parent", "child_ids": [ID]},
+                "expires_at": "2026-12-30T12:00:00Z", "csrf_token": csrf_tok,
+            }).encode("utf-8")
+            return 200, {"set-cookie": "ogk_session=; Max-Age=0\nogk_session=sess-abc123; HttpOnly"}, payload
+        return 200, {}, Done(completed=True).model_dump_json().encode("utf-8")
+
+    monkeypatch.setattr(tr, "_send_once_sync", fake_send)
+    scm = SimpleNamespace(stop_service=lambda _: actions.append("scm.stop"), remove_service=lambda _: actions.append("scm.remove"))
+    dns = SimpleNamespace(rollback_dns_config=lambda: actions.append("dns.rollback"))
+    guard = SimpleNamespace(disable_outbound_dns_guard=lambda: actions.append("guard.disable"))
+
+    with pytest.raises(TransportError) as exc_info:
+        authorized_uninstall(cfg, username="parent@lab.local", password="wrong-password", transport=tr, dns_manager=dns, scm_backend=scm, dns_guard=guard)
+    assert exc_info.value.status_code == 401 and actions == [] and cfg.db_path.exists()
+
+    seen.clear()
+    res = authorized_uninstall(cfg, username="parent@lab.local", password="StrongPass123!", transport=tr, dns_manager=dns, scm_backend=scm, dns_guard=guard)
+    assert res == {"revoked": True, "uninstalled": True, "device_id": str(ID)}
+    assert [r["path"] for r in seen] == ["/api/v1/auth/login", f"/api/v1/devices/{ID}/revoke", "/api/v1/auth/logout"]
+    rev = seen[1]["headers"]
+    assert rev["cookie"] == "ogk_session=sess-abc123" and rev["x-csrf-token"] == csrf_tok and rev["origin"] == f"https://{tr._netloc}"
+    assert UUID(rev["idempotency-key"])
+    assert actions == ["scm.stop", "scm.remove", "dns.rollback", "guard.disable"]
+    assert not cfg.db_path.exists() and not cfg.device_public_path.exists() and not cfg.dns_snapshot_path.exists()
+    audit_text = (cfg.data_dir / "audit_local.log").read_text(encoding="utf-8")
+    assert "StrongPass123!" not in audit_text and "sess-abc123" not in audit_text
+    assert [json.loads(line)["action"] for line in audit_text.splitlines()] == ["uninstall_service", "authorized_uninstall"]

@@ -43,7 +43,7 @@ class AppRuleEvaluator:
     def __init__(self) -> None:
         self._hash_cache: dict[tuple[str, int, int], str] = {}
 
-    def _resolve_sha256(self, snapshot: ProcessSnapshot) -> str | None:
+    def resolve_sha256(self, snapshot: ProcessSnapshot) -> str | None:
         if snapshot.executable_sha256:
             return snapshot.executable_sha256.strip().lower()
         if snapshot.executable_path is None:
@@ -52,6 +52,9 @@ class AppRuleEvaluator:
             return compute_executable_sha256(snapshot.executable_path, self._hash_cache)
         except OSError:
             return None
+
+    def _resolve_sha256(self, snapshot: ProcessSnapshot) -> str | None:
+        return self.resolve_sha256(snapshot)
 
     def _resolve_name(self, snapshot: ProcessSnapshot) -> str | None:
         for candidate in (snapshot.process_name, snapshot.executable_path):

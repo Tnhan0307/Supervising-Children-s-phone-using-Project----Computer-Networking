@@ -143,6 +143,7 @@ class AgentOrchestrator:
         self.runtime._last_reason = None
         self.runtime._last_set_by = None
         self.runtime.quota_tracker = QuotaTracker()
+        self.runtime.group_budget_tracker.reset()
         self.runtime.usage_tracker = ForegroundUsageTracker()
 
     async def _send_command_ack(self, ack: CommandAck) -> bool:
@@ -251,6 +252,14 @@ class AgentOrchestrator:
         return ack
 
     async def run_heartbeat_once(self) -> dict:
+        if self._dns_active and self.dns_adapter is not None:
+            reconcile = getattr(self.dns_adapter, "reconcile_dns_if_changed", None)
+            if reconcile is not None:
+                try:
+                    await asyncio.to_thread(reconcile, self.dns_bind_host)
+                except Exception:
+                    pass
+
         device_id = self._resolve_device_id()
         hb_in = self.runtime.build_heartbeat_input()
         try:
