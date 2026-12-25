@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ApiClient, escapeHTML, duration, dateRange, reportCSV} from '../../dashboard/static/core.js';
+import {ApiClient, escapeHTML, duration, dateRange, reportCSV, initialPolicy} from '../../dashboard/static/core.js';
 import {groupUsageByWeek} from '../../dashboard/static/charts.js';
 
 test('escape HTML, duration and inclusive date ranges',()=>{
@@ -12,6 +12,17 @@ test('CSV protects spreadsheet formula injection',()=>{
   const csv=reportCSV({child_id:'id',timezone:'UTC',days:[],top_apps:[{subject:'=HYPERLINK("bad")',duration_sec:60}],top_domains:[]});
   assert.ok(csv.startsWith('\ufeff'));
   assert.ok(csv.includes("'=HYPERLINK"));
+});
+
+test('first policy has independent schedules and all six categories', () => {
+  const policy = initialPolicy();
+  assert.equal(policy.schedule.allowed.length, 7);
+  assert.ok(policy.schedule.allowed.every(day => day.length === 48));
+  assert.equal(new Set(policy.category_rules.map(rule => rule.category)).size, 6);
+  assert.equal(policy.schedule.allowed[0][14], true);
+  policy.schedule.allowed[0][14] = false;
+  assert.equal(policy.schedule.allowed[1][14], true);
+  assert.equal(initialPolicy().schedule.allowed[0][14], true);
 });
 test('weekly totals split on Monday and keep the selected dates across years', () => {
   const rows = [

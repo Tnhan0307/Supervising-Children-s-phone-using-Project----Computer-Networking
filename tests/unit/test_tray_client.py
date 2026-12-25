@@ -2,6 +2,9 @@ import asyncio
 import json
 from pathlib import Path
 import struct
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 import pytest
 from dashboard.pipe_client import (
@@ -59,6 +62,108 @@ def test_native_transport_requires_trusted_server_configuration():
         )
 
 
+class FakeWinError(OSError):
+    def __init__(self, winerror):
+        self.winerror = winerror
+
+
+def test_pipe_open_retries_transient_errors_with_child_access(monkeypatch, tmp_path):
+    from dashboard import pipe_client
+
+    handle = object()
+    create_file = Mock(side_effect=[FakeWinError(2), FakeWinError(231), handle])
+    sleep = Mock()
+    monkeypatch.setitem(
+        sys.modules, "win32file", SimpleNamespace(CreateFile=create_file)
+    )
+    monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace(error=FakeWinError))
+    monkeypatch.setitem(
+        sys.modules,
+        "winerror",
+        SimpleNamespace(ERROR_FILE_NOT_FOUND=2, ERROR_PIPE_BUSY=231),
+    )
+    monkeypatch.setattr(pipe_client.time, "sleep", sleep)
+    channel = WindowsPipeChannel(
+        r"\\.\pipe\OGK.device.session", tmp_path / "service.exe", "0" * 64
+    )
+
+    assert channel._open_pipe(pipe_client.time.monotonic() + 1) is handle
+    assert create_file.call_count == sleep.call_count + 1 == 3
+    assert create_file.call_args.args[1] == 0x0012019B
+    create_file.reset_mock(side_effect=True)
+    create_file.side_effect = FakeWinError(5)
+    with pytest.raises(FakeWinError):
+        channel._open_pipe(pipe_client.time.monotonic() + 1)
+    create_file.assert_called_once()
+
+
+def test_pipe_refuses_handle_with_non_system_owner(monkeypatch, tmp_path):
+    security = SimpleNamespace(
+        GetSecurityInfo=Mock(
+            return_value=SimpleNamespace(
+                GetSecurityDescriptorOwner=lambda: "S-1-5-21-1",
+            )
+        ),
+        ConvertSidToStringSid=str,
+        SE_FILE_OBJECT=1,
+        OWNER_SECURITY_INFORMATION=1,
+    )
+    monkeypatch.setitem(sys.modules, "win32security", security)
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace())
+    channel = WindowsPipeChannel(
+        r"\\.\pipe\OGK.device.session", tmp_path / "service.exe", "0" * 64
+    )
+    handle = object()
+    with pytest.raises(PermissionError, match="LocalSystem"):
+        channel.verify_server(handle)
+    security.GetSecurityInfo.assert_called_once_with(handle, 1, 1)
+
+
+def test_pipe_timeout_cancels_and_waits_before_closing(monkeypatch, tmp_path):
+    handle = Mock()
+    event = Mock()
+    sequence = Mock()
+    sequence.finish.side_effect = FakeWinError(995)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setitem(
+        sys.modules,
+        "pywintypes",
+        SimpleNamespace(error=FakeWinError, OVERLAPPED=SimpleNamespace),
+    )
+    monkeypatch.setitem(
+        sys.modules, "winerror", SimpleNamespace(ERROR_OPERATION_ABORTED=995)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32event",
+        SimpleNamespace(
+            CreateEvent=Mock(return_value=event),
+            WaitForSingleObject=Mock(return_value=258),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32file",
+        SimpleNamespace(
+            WriteFile=Mock(return_value=(997, None)),
+            CancelIo=sequence.cancel,
+            GetOverlappedResult=sequence.finish,
+        ),
+    )
+    channel = WindowsPipeChannel(
+        r"\\.\pipe\OGK.device.session", tmp_path / "service.exe", "0" * 64
+    )
+    monkeypatch.setattr(channel, "_open_pipe", Mock(return_value=handle))
+    monkeypatch.setattr(channel, "verify_server", Mock())
+    with pytest.raises(TimeoutError):
+        channel.exchange(b"request")
+    assert [call[0] for call in sequence.mock_calls] == ["cancel", "finish"]
+    sequence.cancel.assert_called_once_with(handle)
+    assert sequence.finish.call_args.args[2] is True
+    event.Close.assert_called_once()
+    handle.Close.assert_called_once()
+
+
 def test_preview_channel_returns_typed_status_and_records_request(tmp_path):
     from shared.models import ChildRequestInput
 
@@ -97,9 +202,13 @@ def test_preview_channel_returns_typed_status_and_records_request(tmp_path):
 
     child = str(CHILD_IDS[0])
     parent = TestClient(http.app)
-    parent_session = parent.post("/api/v1/auth/login", json={
-        "username": "phuhuynh", "password": "OpenGuardParent",
-    }).json()
+    parent_session = parent.post(
+        "/api/v1/auth/login",
+        json={
+            "username": "phuhuynh",
+            "password": "OpenGuardParent",
+        },
+    ).json()
     view = parent.get(f"/api/v1/children/{child}/policy").json()
     view["policy"]["quota"]["weekday_sec"] += 600
     result = parent.put(

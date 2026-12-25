@@ -34,8 +34,8 @@ def make_window(client, *, demo=False, dashboard_url="http://127.0.0.1:8765/chil
     )
 
     class Bridge(QObject):
-        result = Signal(object)
-        failed = Signal(str)
+        result = Signal(object, bool)
+        failed = Signal(str, bool)
 
     class TrayWindow(QDialog):
         def __init__(self):
@@ -87,9 +87,11 @@ def make_window(client, *, demo=False, dashboard_url="http://127.0.0.1:8765/chil
             self.executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="ogk-tray-ipc"
             )
-            self.busy = False
+            self.polling = False
+            self.submitting = False
             self.quitting = False
             self.previous_remaining = None
+            self.previous_agent_state = None
             self.tray = QSystemTrayIcon(self)
             image = QPixmap(64, 64)
             image.fill(QColor("#800020"))
@@ -153,51 +155,64 @@ def make_window(client, *, demo=False, dashboard_url="http://127.0.0.1:8765/chil
                 pass
 
         def submit(self, request):
-            if self.busy:
-                self.status.setText("Đang kết nối, con thử lại sau một chút nhé.")
+            if self.quitting:
                 return
-            self.busy = True
+            if self.submitting:
+                self.status.setText("Yêu cầu trước đang được gửi.")
+                return
+            self.submitting = True
+            self.status.setText("Đang gửi yêu cầu…")
 
             def task():
                 try:
                     response = asyncio.run(client.call(request))
-                    self.bridge.result.emit(response.result)
+                    self.bridge.result.emit(response.result, False)
                 except Exception as exc:
-                    self.bridge.failed.emit(str(exc))
+                    self.bridge.failed.emit(str(exc), False)
 
             self.executor.submit(task)
 
         def poll(self):
-            if self.busy or self.quitting:
+            if self.quitting:
                 return
             if not self.tray.isVisible():
                 self.shutdown()
                 return
+            if self.polling or self.submitting:
+                return
             # Presence cũng phải ở worker, không để IPC timeout làm đứng UI.
-            self.busy = True
-            visible = self.tray.isVisible()
+            self.polling = True
 
             def task():
-                self.presence(visible)
+                if self.quitting:
+                    return
+                self.presence(True)
                 try:
                     self.bridge.result.emit(
                         asyncio.run(
                             client.call(IPCRequest(request_id=uuid4(), method="status"))
-                        ).result
+                        ).result,
+                        True,
                     )
                 except Exception as exc:
-                    self.bridge.failed.emit(str(exc))
+                    self.bridge.failed.emit(str(exc), True)
 
             self.executor.submit(task)
 
-        def received(self, result):
-            self.busy = False
+        def received(self, result, from_poll):
+            if self.quitting:
+                return
+            if from_poll:
+                self.polling = False
+            else:
+                self.submitting = False
             if isinstance(result, TrayStatus):
                 self.remaining.setText(f"{result.remaining_sec // 60} phút còn lại")
                 reason = result.reason or "Quy tắc hiện tại do phụ huynh thiết lập."
                 if result.set_by:
                     reason += f"\nNgười đặt luật: {result.set_by}"
-                self.status.setText(reason)
+                if not self.submitting:
+                    self.status.setText(reason)
                 warnings = crossed_warnings(
                     self.previous_remaining, result.remaining_sec
                 )
@@ -207,13 +222,19 @@ def make_window(client, *, demo=False, dashboard_url="http://127.0.0.1:8765/chil
                         "Sắp đến giờ nghỉ",
                         f"Còn {min(warnings) // 60} phút theo bộ đếm. Con nhớ lưu bài nhé.",
                     )
-                if result.agent_state == "locked":
+                just_locked = (
+                    result.agent_state == "locked"
+                    and self.previous_agent_state != "locked"
+                )
+                self.previous_agent_state = result.agent_state
+                if just_locked:
                     self.show()
                     self.tray.showMessage(
                         "Vì sao con bị khóa?",
                         result.reason or "Hết thời gian theo quy tắc của phụ huynh.",
                     )
             else:
+                self.status.setText("Đã gửi yêu cầu.")
                 QMessageBox.information(
                     self,
                     "Đã ghi nhận",
@@ -221,10 +242,16 @@ def make_window(client, *, demo=False, dashboard_url="http://127.0.0.1:8765/chil
                     + ("\nĐây là dữ liệu mô phỏng." if demo else ""),
                 )
 
-        def failure(self, message):
-            self.busy = False
-            self.remaining.setText("Chưa kết nối")
-            self.status.setText(message)
+        def failure(self, message, from_poll):
+            if self.quitting:
+                return
+            if from_poll:
+                self.polling = False
+                self.remaining.setText("Chưa kết nối")
+            else:
+                self.submitting = False
+            if not self.submitting:
+                self.status.setText(message)
 
         def request_reason(self):
             reason, accepted = QInputDialog.getMultiLineText(

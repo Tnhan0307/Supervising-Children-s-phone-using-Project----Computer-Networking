@@ -9,6 +9,8 @@ import time
 from shared.models import IPCRequest, IPCResponse
 
 MAX_FRAME = 65536
+# Match the child account's DACL, which excludes FILE_CREATE_PIPE_INSTANCE.
+PIPE_CLIENT_ACCESS = 0x0012019B
 
 
 def crossed_warnings(previous: int | None, current: int) -> list[int]:
@@ -56,8 +58,16 @@ class WindowsPipeChannel:
         import ctypes
         from ctypes import wintypes
         import psutil
-        import win32api
         import win32security
+
+        descriptor = win32security.GetSecurityInfo(
+            handle,
+            win32security.SE_FILE_OBJECT,
+            win32security.OWNER_SECURITY_INFORMATION,
+        )
+        sid = descriptor.GetSecurityDescriptorOwner()
+        if sid is None or win32security.ConvertSidToStringSid(sid) != "S-1-5-18":
+            raise PermissionError("Pipe phải thuộc sở hữu của LocalSystem")
 
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         get_pid = kernel.GetNamedPipeServerProcessId
@@ -66,28 +76,34 @@ class WindowsPipeChannel:
         pid = wintypes.ULONG()
         if not get_pid(int(handle), ctypes.byref(pid)):
             raise OSError(ctypes.get_last_error(), "Không xác minh được server pipe")
-        process = win32api.OpenProcess(0x1000, False, pid.value)
-        try:
-            token = win32security.OpenProcessToken(process, 8)
+        executable = Path(psutil.Process(pid.value).exe())
+        if executable.resolve() != self.executable.resolve():
+            raise PermissionError("Executable server không khớp")
+        with executable.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != self.sha256:
+            raise PermissionError("Hash executable server không khớp")
+
+    def _open_pipe(self, deadline):
+        import pywintypes
+        import win32file
+        import winerror
+
+        for attempt in range(3):
             try:
-                sid = win32security.GetTokenInformation(token, win32security.TokenUser)[
-                    0
-                ]
-                if win32security.ConvertSidToStringSid(sid) != "S-1-5-18":
-                    raise PermissionError("IPC server phải chạy LocalSystem")
-            finally:
-                token.Close()
-            executable = Path(psutil.Process(pid.value).exe())
-            if executable.resolve() != self.executable.resolve():
-                raise PermissionError("Executable server không khớp")
-            digest = hashlib.sha256()
-            with executable.open("rb") as stream:
-                for block in iter(lambda: stream.read(1048576), b""):
-                    digest.update(block)
-            if digest.hexdigest() != self.sha256:
-                raise PermissionError("Hash executable server không khớp")
-        finally:
-            process.Close()
+                return win32file.CreateFile(
+                    self.pipe_name, PIPE_CLIENT_ACCESS, 0, None, 3, 0x40000000, None
+                )
+            except pywintypes.error as exc:
+                remaining = deadline - time.monotonic()
+                if (
+                    attempt == 2
+                    or remaining <= 0
+                    or exc.winerror
+                    not in (winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PIPE_BUSY)
+                ):
+                    raise
+                time.sleep(min(0.04, remaining))
 
     def exchange(self, frame):
         if sys.platform != "win32":
@@ -95,13 +111,10 @@ class WindowsPipeChannel:
         import pywintypes
         import win32event
         import win32file
-        import win32pipe
+        import winerror
 
         deadline = time.monotonic() + self.timeout
-        win32pipe.WaitNamedPipe(self.pipe_name, int(self.timeout * 1000))
-        handle = win32file.CreateFile(
-            self.pipe_name, 0xC0000000, 0, None, 3, 0x40000000, None
-        )
+        handle = self._open_pipe(deadline)
 
         def transfer(size=None, data=None):
             event = win32event.CreateEvent(None, True, False, None)
@@ -117,8 +130,13 @@ class WindowsPipeChannel:
                 if status == 997:
                     remaining = max(0, int((deadline - time.monotonic()) * 1000))
                     if win32event.WaitForSingleObject(event, remaining) != 0:
-                        win32file.CancelIoEx(handle, overlapped)
-                        win32event.WaitForSingleObject(event, 1000)
+                        # The request and cancellation run on the same worker thread.
+                        win32file.CancelIo(handle)
+                        try:
+                            win32file.GetOverlappedResult(handle, overlapped, True)
+                        except pywintypes.error as exc:
+                            if exc.winerror != winerror.ERROR_OPERATION_ABORTED:
+                                raise
                         raise TimeoutError("IPC server chưa phản hồi")
                 count = win32file.GetOverlappedResult(handle, overlapped, False)
                 return bytes(buffer[:count]) if data is None else count

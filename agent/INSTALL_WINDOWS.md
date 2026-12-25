@@ -43,7 +43,7 @@ Nhận từ người làm server: **HTTPS origin**, **SHA-256 chứng chỉ**, *
 [Environment]::SetEnvironmentVariable('OGK_SERVER_CERT_SHA256', 'SHA256_CHUNG_CHI_64_KY_TU_HEX_THUONG', 'Machine')
 [Environment]::SetEnvironmentVariable('OGK_AGENT_DATA_DIR', 'C:\ProgramData\OpenGuardKids', 'Machine')
 [Environment]::SetEnvironmentVariable('OGK_UPSTREAM_DNS', '1.1.1.1,8.8.8.8', 'Machine')
-[Environment]::SetEnvironmentVariable('OGK_POLICY_KEY_VERSION', 'lab-v1', 'Machine')
+[Environment]::SetEnvironmentVariable('OGK_POLICY_KEY_VERSION', 'PHIEN_BAN_KHOA_TU_SERVER', 'Machine')
 ```
 
 Service chạy bằng **LocalSystem** và không tự đọc `.env` hay biến User của người đang mở terminal. Sau khi đặt cấu hình, khởi động lại máy lab để service nhận môi trường mới. Khi mở PowerShell mới, khai báo lại `$AgentPython` và vào lại gốc repo.
@@ -54,7 +54,9 @@ N1 lấy SHA-256 từ chứng chỉ server bằng OpenSSL:
 openssl x509 -in .\server.crt -noout -fingerprint -sha256
 ```
 
-Lấy phần sau dấu `=`, bỏ dấu `:`, chuyển sang chữ thường. Không dùng hash nội dung file PEM thay cho dấu vân tay chứng chỉ. `lab-v1` phải khớp phiên bản N1 sử dụng; không đưa token, mật khẩu hoặc khóa HMAC vào file hướng dẫn/Git.
+Lấy phần sau dấu `=`, bỏ dấu `:`, chuyển sang chữ thường. Không dùng hash nội dung file PEM thay cho dấu vân tay chứng chỉ. Điền `OGK_POLICY_KEY_VERSION` theo `key_version` của server đang chạy. Giữ token, mật khẩu và khóa HMAC ngoài Git.
+
+`OGK_ENABLE_DNS_GUARD` mặc định tắt. Trên máy lab, chỉ bật biến mức Machine này sau khi kiểm tra DNS listener và quy trình khôi phục DNS.
 
 ## 4. Đăng ký, cài và quản lý service
 
@@ -102,7 +104,15 @@ Khôi phục theo `dns_backup.json` trong thư mục dữ liệu. Nếu chưa c�
 
 Lệnh cố dừng/gỡ service, gọi hoàn nguyên DNS và ghi `audit_local.log`. Task Scheduler, dữ liệu cục bộ và credential trên server cần xử lý riêng; lệnh này chưa tự thu hồi thiết bị.
 
-Cả sáu lệnh cũng gọi được qua `python -m agent.windows ...`. Xem tham số bằng `& $AgentPython -m agent.service --help`.
+**F. Gỡ có xác thực phụ huynh — Admin:**
+
+```powershell
+& $AgentPython -m agent.service authorized-uninstall --require-pin
+```
+
+Lệnh yêu cầu tài khoản phụ huynh để thu hồi thiết bị trên server trước khi dọn service và dữ liệu cục bộ.
+
+Xem các lệnh bằng `& $AgentPython -m agent.service --help`.
 
 ## 5. Chạy tray và khởi động khi đăng nhập
 

@@ -7,7 +7,8 @@ import {
   escapeHTML as e,
   duration as fmt,
   dateRange,
-  reportCSV
+  reportCSV,
+  initialPolicy
 } from './core.js';
 import {
   drawUsage,
@@ -19,15 +20,15 @@ const $ = selector => document.querySelector(selector);
 const api = new ApiClient();
 const demo = document.body.dataset.mode === 'demo';
 const titles = {
-  overview: ['Tổng quan sử dụng', 'Một góc nhìn rõ ràng về thời gian trên máy tính của con.'],
-  reports: ['Báo cáo hoạt động', 'Hiểu thói quen sử dụng, cùng con điều chỉnh mỗi ngày.'],
-  policies: ['Thời gian & quy tắc', 'Thống nhất giới hạn rõ ràng, dành chỗ cho những điều quan trọng.'],
-  requests: ['Lắng nghe con', 'Mỗi yêu cầu là một cơ hội để cùng trao đổi.'],
-  devices: ['Thiết bị của con', 'Quản lý các máy tính được ghép với hồ sơ này.'],
-  audit: ['Lịch sử thay đổi', 'Con và phụ huynh đều biết ai đã thay đổi quy tắc.'],
-  privacy: ['Minh bạch & quyền riêng tư', 'Hiểu rõ dữ liệu nào được ghi nhận và ai có thể xem.'],
-  child: ['Góc của con', 'Thời gian của con, những điều con cần biết.'],
-  login: ['Chào mừng trở lại', 'Cùng con xây dựng những thói quen số lành mạnh.'],
+  overview: ['Tổng quan sử dụng', ''],
+  reports: ['Báo cáo hoạt động', ''],
+  policies: ['Thời gian & quy tắc', ''],
+  requests: ['Yêu cầu của con', ''],
+  devices: ['Thiết bị của con', ''],
+  audit: ['Lịch sử thay đổi', ''],
+  privacy: ['Quyền riêng tư', ''],
+  child: ['Góc của con', ''],
+  login: ['Đăng nhập', ''],
 };
 const pages = {
   '/': 'overview',
@@ -52,6 +53,7 @@ const state = {
   requests: [],
   audit: [],
   policy: null,
+  policyMissing: false,
   draft: null,
   dirty: false,
   range: 7,
@@ -106,7 +108,7 @@ function notice(message) {
 }
 
 function empty(title, message) {
-  return `<div class="empty-state"><h3>${e(title)}</h3><p>${e(message)}</p></div>`;
+  return `<div class="empty-state"><h3>${e(title)}</h3>${message ? `<p>${e(message)}</p>` : ""}</div>`;
 }
 
 function metric(label, value, meta, icon, featured = false) {
@@ -119,7 +121,7 @@ function statsHTML() {
   return `<div class="metrics">${metric('Thời gian sử dụng',e(fmt(sumUsed())),`${count} ngày trong khoảng đã chọn`,'◷',true)}
     ${metric('Trung bình mỗi ngày',e(fmt(sumUsed()/count)),'Tính cả ngày chưa phát sinh hoạt động','▥')}
     ${metric('Lượt ngăn chặn',`${blocked}<span class="unit"> lượt</span>`,'Theo quy tắc đã thiết lập','◇')}
-    ${metric('Yêu cầu chờ duyệt',`${pending().length}<span class="unit"> yêu cầu</span>`,'Lắng nghe điều con đang cần','♡')}</div>`;
+    ${metric('Yêu cầu chờ duyệt',`${pending().length}<span class="unit"> yêu cầu</span>`,'','♡')}</div>`;
 }
 
 function usagePoints() {
@@ -173,7 +175,7 @@ function quotaHTML() {
     used = todayUsed(),
     remaining = quota === null ? null : Math.max(0, quota - used);
   const percent = quota ? Math.min(100, Math.round(used / quota * 100)) : quota === 0 ? 100 : 0;
-  return `<section class="panel quota-card"><div class="panel-heading"><div><h2>Hạn mức hôm nay</h2><p>Một khoảng nghỉ cũng rất cần thiết</p></div></div>
+  return `<section class="panel quota-card"><div class="panel-heading"><div><h2>Hạn mức hôm nay</h2></div></div>
     <div class="ring" style="--progress:${percent}" role="progressbar" aria-label="Tỷ lệ hạn mức đã dùng" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}"><div class="ring-content"><strong>${remaining===null?'—':e(fmt(remaining))}</strong><span>còn lại hôm nay</span></div></div>
     <p class="quota-caption">Đã dùng <strong>${e(fmt(used))}</strong>${quota===null?'':` trên ${e(fmt(quota))}`}</p>
     <button class="button secondary" data-action="${state.page==='child'?'ask-time':'go-policy'}">${state.page==='child'?'Xin thêm thời gian':'Điều chỉnh hạn mức'}</button>
@@ -197,7 +199,7 @@ function requestTitle(row) {
 }
 
 function miniRequestsHTML() {
-  return `<section class="panel"><div class="panel-heading"><h2>Điều con muốn nói</h2><button class="text-button" data-action="go-requests">Xem tất cả</button></div>${pending().length?pending().slice(0,2).map(row => `<div class="request-mini"><div class="request-mini-title">${e(requestTitle(row))}</div><p>${row.domain?`${e(row.domain)} · `:''}${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}</p><div class="mini-request-actions"><button class="button primary" data-action="approve" data-id="${e(row.request_id)}">Đồng ý</button><button class="button secondary" data-action="deny" data-id="${e(row.request_id)}">Từ chối</button></div></div>`).join(''):empty('Đã lắng nghe hết rồi','Mọi yêu cầu của con đều đã có phản hồi.')}</section>`;
+  return `<section class="panel"><div class="panel-heading"><h2>Yêu cầu chờ duyệt</h2><button class="text-button" data-action="go-requests">Xem tất cả</button></div>${pending().length?pending().slice(0,2).map(row => `<div class="request-mini"><div class="request-mini-title">${e(requestTitle(row))}</div><p>${row.domain?`${e(row.domain)} · `:''}${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}</p><div class="mini-request-actions"><button class="button primary" data-action="approve" data-id="${e(row.request_id)}">Đồng ý</button><button class="button secondary" data-action="deny" data-id="${e(row.request_id)}">Từ chối</button></div></div>`).join(''):empty('Không có yêu cầu chờ duyệt','')}</section>`;
 }
 
 function overviewHTML() {
@@ -248,21 +250,21 @@ function rulesTable(kind) {
 }
 
 function policiesHTML() {
-  if (!state.policy) return empty('Chưa đọc được chính sách', 'Người phụ trách server cần nối API đọc chính sách để mở biểu mẫu này.');
-  state.draft ||= structuredClone(state.policy.policy);
+  if (!state.policy && !state.policyMissing) return empty('Chưa đọc được chính sách', 'Bấm Làm mới để tải lại chính sách.');
+  state.draft ||= state.policy ? structuredClone(state.policy.policy) : initialPolicy();
   const policy = state.draft;
   return `<form id="policy-form" class="stack"><div class="settings-grid"><section class="panel"><div class="panel-heading"><div><h2>Hạn mức mỗi ngày</h2><p>Thời gian hoạt động thực tế, đơn vị phút</p></div></div><div class="inline-fields"><label class="field">Ngày thường<input type="number" name="weekday" min="0" max="1440" step="1" required value="${policy.quota.weekday_sec/60}"><small>Thứ Hai đến thứ Sáu</small></label><label class="field">Cuối tuần<input type="number" name="weekend" min="0" max="1440" step="1" required value="${policy.quota.weekend_sec/60}"><small>Thứ Bảy và Chủ nhật</small></label></div></section>
-    <section class="panel"><div class="panel-heading"><div><h2>Tìm kiếm an toàn</h2><p>Cấu hình SafeSearch cho công cụ tìm kiếm</p></div></div><label class="toggle-row"><span>Bật SafeSearch<p>Agent sẽ áp dụng khi nhận chính sách mới.</p></span><input type="checkbox" name="safesearch" class="toggle" aria-label="Bật SafeSearch" ${policy.safesearch?'checked':''}></label></section></div>
+    <section class="panel"><div class="panel-heading"><div><h2>Tìm kiếm an toàn</h2></div></div><label class="toggle-row"><span>Bật SafeSearch<p>Agent sẽ áp dụng khi nhận chính sách mới.</p></span><input type="checkbox" name="safesearch" class="toggle" aria-label="Bật SafeSearch" ${policy.safesearch?'checked':''}></label></section></div>
     <section class="panel"><div class="panel-heading"><div><h2>Lịch sử dụng trong tuần</h2><p>Chọn từng ô 30 phút · Múi giờ ${e(policy.schedule.timezone)}</p></div></div>${scheduleHTML()}</section>
-    <section class="panel"><div class="panel-heading"><div><h2>Nhóm nội dung</h2><p>Quy tắc mặc định dành cho hồ sơ này</p></div></div><div class="category-grid">${policy.category_rules.map(rule=>`<label class="category-row">${e(categories[rule.category])}<select data-category="${e(rule.category)}" aria-label="Quy tắc ${e(categories[rule.category])}"><option value="allow" ${rule.action==='allow'?'selected':''}>Cho phép</option><option value="block" ${rule.action==='block'?'selected':''}>Chặn</option></select></label>`).join('')}</div></section>
+    <section class="panel"><div class="panel-heading"><div><h2>Nhóm nội dung</h2></div></div><div class="category-grid">${policy.category_rules.map(rule=>`<label class="category-row">${e(categories[rule.category])}<select data-category="${e(rule.category)}" aria-label="Quy tắc ${e(categories[rule.category])}"><option value="allow" ${rule.action==='allow'?'selected':''}>Cho phép</option><option value="block" ${rule.action==='block'?'selected':''}>Chặn</option></select></label>`).join('')}</div></section>
     <section class="panel"><div class="panel-heading"><div><h2>Quy tắc tên miền</h2><p>Tên miền thuần, gồm cả tên miền con nếu được chọn</p></div><button type="button" class="button secondary small" data-action="add-domain">+ Thêm tên miền</button></div>${rulesTable('domain')}</section>
     <section class="panel"><div class="panel-heading"><div><h2>Quy tắc ứng dụng</h2><p>Đối chiếu tên tiến trình và SHA-256 của tệp</p></div><button type="button" class="button secondary small" data-action="add-app">+ Thêm ứng dụng</button></div>${rulesTable('app')}</section>
-    <div class="save-bar"><span id="save-status">${state.dirty?'Có thay đổi chưa lưu':'Chính sách hiện tại'}<small>Phiên bản ${state.policy.version}</small></span><button class="button" type="submit" id="save-policy">Lưu thay đổi</button></div></form>`;
+    <div class="save-bar"><span id="save-status">${state.dirty?'Có thay đổi chưa lưu':state.policyMissing?'Chưa có chính sách':'Chính sách hiện tại'}${state.policy ? `<small>Phiên bản ${state.policy.version}</small>` : ''}</span><button class="button" type="submit" id="save-policy">${state.policyMissing?'Tạo chính sách':'Lưu thay đổi'}</button></div></form>`;
 }
 
 function requestsHTML() {
   const rows = state.requests.filter(row => state.requestTab === 'all' || row.status === state.requestTab);
-  return `<div class="tabs" role="group" aria-label="Lọc yêu cầu">${[['pending','Chờ duyệt'],['approved','Đã đồng ý'],['denied','Đã từ chối'],['all','Tất cả']].map(([key,label])=>`<button class="${state.requestTab===key?'active':''}" data-tab="${key}" aria-pressed="${state.requestTab===key}">${label}</button>`).join('')}</div>${rows.length?rows.map(row=>`<article class="request-card"><span class="request-type">${icon('heart')}</span><div class="request-info"><h3>${e(requestTitle(row))}${badge(row.status)}</h3><p>${row.domain?`${e(row.domain)}<br>`:''}Lý do: ${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}${row.response_reason?`<br>Phản hồi: ${e(row.response_reason)}`:''}</p></div>${row.status==='pending'?`<div class="mini-request-actions"><button class="button primary" data-action="approve" data-id="${e(row.request_id)}">Đồng ý</button><button class="button secondary" data-action="deny" data-id="${e(row.request_id)}">Từ chối</button></div>`:''}</article>`).join(''):empty('Chưa có yêu cầu trong mục này','Khi con gửi một yêu cầu, bạn sẽ thấy nội dung và có thể phản hồi tại đây.')}`;
+  return `<div class="tabs" role="group" aria-label="Lọc yêu cầu">${[['pending','Chờ duyệt'],['approved','Đã đồng ý'],['denied','Đã từ chối'],['all','Tất cả']].map(([key,label])=>`<button class="${state.requestTab===key?'active':''}" data-tab="${key}" aria-pressed="${state.requestTab===key}">${label}</button>`).join('')}</div>${rows.length?rows.map(row=>`<article class="request-card"><span class="request-type">${icon('heart')}</span><div class="request-info"><h3>${e(requestTitle(row))}${badge(row.status)}</h3><p>${row.domain?`${e(row.domain)}<br>`:''}Lý do: ${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}${row.response_reason?`<br>Phản hồi: ${e(row.response_reason)}`:''}</p></div>${row.status==='pending'?`<div class="mini-request-actions"><button class="button primary" data-action="approve" data-id="${e(row.request_id)}">Đồng ý</button><button class="button secondary" data-action="deny" data-id="${e(row.request_id)}">Từ chối</button></div>`:''}</article>`).join(''):empty('Chưa có yêu cầu trong mục này','')}`;
 }
 
 const deviceCommands = {
@@ -360,11 +362,11 @@ function auditDetailsHTML(row) {
 
 function auditHTML(child = false) {
   child ||= state.principal?.role === 'child-view';
-  return `<section class="panel"><div class="panel-heading"><div><h2>${child?'Những điều người lớn đã thay đổi':'Mọi thay đổi đều có dấu vết'}</h2><p>${child?'Con có quyền biết các quy tắc áp dụng với mình.':'Nội dung được ghi nhận từ nhật ký máy chủ.'}</p></div></div>${state.audit.length?state.audit.map(row=>`<article class="timeline-item"><time>${e(new Date(row.ts).toLocaleString('vi-VN'))}</time><h3>Phụ huynh cập nhật quy tắc</h3><span class="change-chip">${e(changeSummary(row))}</span>${child?'':`<p>Người thực hiện <span class="mono">${e(row.actor_id)}</span> · IP ${e(row.source_ip)}</p>`}${auditDetailsHTML(row)}</article>`).join(''):empty('Chưa có thay đổi nào','Khi quy tắc được cập nhật, lịch sử sẽ xuất hiện ở đây.')}${state.auditCursor?'<button class="button secondary" data-action="more-audit">Xem thêm</button>':''}</section>`;
+  return `<section class="panel"><div class="panel-heading"><div><h2>Lịch sử thay đổi</h2></div></div>${state.audit.length?state.audit.map(row=>`<article class="timeline-item"><time>${e(new Date(row.ts).toLocaleString('vi-VN'))}</time><h3>Phụ huynh cập nhật quy tắc</h3><span class="change-chip">${e(changeSummary(row))}</span>${child?'':`<p>Người thực hiện <span class="mono">${e(row.actor_id)}</span> · IP ${e(row.source_ip)}</p>`}${auditDetailsHTML(row)}</article>`).join(''):empty('Chưa có thay đổi nào','Khi quy tắc được cập nhật, lịch sử sẽ xuất hiện ở đây.')}${state.auditCursor?'<button class="button secondary" data-action="more-audit">Xem thêm</button>':''}</section>`;
 }
 
 function privacyHTML() {
-  return `<div class="privacy-cards"><article class="panel"><h3>Dữ liệu vừa đủ</h3><p>Tên ứng dụng, tên miền, thời điểm và thời lượng. Trẻ xem được báo cáo của chính mình.</p></article><article class="panel"><h3>Con được lên tiếng</h3><p>Xin thêm giờ, báo trang bị chặn nhầm và nhận phản hồi có lý do từ phụ huynh.</p></article><article class="panel"><h3>Quy tắc rõ ràng</h3><p>Hiển thị lý do chặn và người đặt luật. Lịch sử thay đổi được chia sẻ với con.</p></article></div><section class="panel prose"><h2>Ứng dụng ghi nhận những gì?</h2><p>Dữ liệu hoạt động gồm thời điểm, thiết bị, hồ sơ trẻ, loại sự kiện, tên ứng dụng hoặc tên miền, thời lượng và chính sách liên quan. Báo cáo tên miền dùng tên đã chuẩn hóa, không hiển thị đường dẫn trang.</p><h2>Thời hạn lưu trữ</h2><p>Thiết kế yêu cầu tự xóa dữ liệu sau 90 ngày và hỗ trợ xóa sớm. Khi thiết bị ngoại tuyến, yêu cầu xóa phải hiện trạng thái chờ cho đến khi thiết bị xác nhận.</p><h2>Điều con cần biết</h2><p>Con được xem hôm nay mình đã dùng gì, còn bao nhiêu thời gian và vì sao một ứng dụng hoặc trang bị chặn. Con có thể gửi yêu cầu và cùng phụ huynh trao đổi về các quy tắc.</p><h2>Phạm vi bản hiện tại</h2><p>${demo?'Đây là bản xem thử với hồ sơ, sự kiện và thiết bị hư cấu. Các thao tác được lưu cục bộ trong dữ liệu mô phỏng.':'Giao diện phụ thuộc API xác thực, lưu trữ và agent của nhóm. Chức năng máy chủ chưa hoàn thành sẽ hiện thông báo rõ ràng.'}</p></section>${state.page==='privacy'&&state.principal?.role==='parent'?`<section class="panel" style="margin-top:22px"><div class="section-title"><div><h2>Xóa dữ liệu hoạt động</h2><p>Áp dụng cho hồ sơ ${e(childName())}, giữ cấu hình hồ sơ.</p></div><button class="button danger" data-action="delete-data">Yêu cầu xóa dữ liệu</button></div></section>`:''}`;
+  return `<div class="privacy-cards"><article class="panel"><h3>Dữ liệu thu thập</h3><p>Tên ứng dụng, tên miền, thời điểm và thời lượng. Trẻ xem được báo cáo của chính mình.</p></article><article class="panel"><h3>Yêu cầu của con</h3><p>Xin thêm giờ, báo trang bị chặn nhầm và nhận phản hồi có lý do từ phụ huynh.</p></article><article class="panel"><h3>Quy tắc và lịch sử</h3><p>Hiển thị lý do chặn và người đặt luật. Lịch sử thay đổi được chia sẻ với con.</p></article></div><section class="panel prose"><h2>Ứng dụng ghi nhận những gì?</h2><p>Dữ liệu hoạt động gồm thời điểm, thiết bị, hồ sơ trẻ, loại sự kiện, tên ứng dụng hoặc tên miền, thời lượng và chính sách liên quan. Báo cáo tên miền dùng tên đã chuẩn hóa, không hiển thị đường dẫn trang.</p><h2>Thời hạn lưu trữ</h2><p>Thiết kế yêu cầu tự xóa dữ liệu sau 90 ngày và hỗ trợ xóa sớm. Khi thiết bị ngoại tuyến, yêu cầu xóa phải hiện trạng thái chờ cho đến khi thiết bị xác nhận.</p><h2>Điều con cần biết</h2><p>Con được xem hôm nay mình đã dùng gì, còn bao nhiêu thời gian và vì sao một ứng dụng hoặc trang bị chặn. Con có thể gửi yêu cầu và cùng phụ huynh trao đổi về các quy tắc.</p><h2>Phạm vi bản hiện tại</h2><p>${demo?'Đây là bản xem thử với hồ sơ, sự kiện và thiết bị hư cấu. Các thao tác được lưu cục bộ trong dữ liệu mô phỏng.':'Giao diện phụ thuộc API xác thực, lưu trữ và agent của nhóm. Chức năng máy chủ chưa hoàn thành sẽ hiện thông báo rõ ràng.'}</p></section>${state.page==='privacy'&&state.principal?.role==='parent'?`<section class="panel" style="margin-top:22px"><div class="section-title"><div><h2>Xóa dữ liệu hoạt động</h2><p>Áp dụng cho hồ sơ ${e(childName())}, giữ cấu hình hồ sơ.</p></div><button class="button danger" data-action="delete-data">Yêu cầu xóa dữ liệu</button></div></section>`:''}`;
 }
 
 function childHTML() {
@@ -383,7 +385,7 @@ function loginHTML() {
   const credentials = '<label class="field">Tên đăng nhập<input name="username" required maxlength="100" autocomplete="username"></label><label class="field">Mật khẩu<input name="password" type="password" minlength="10" maxlength="1024" required autocomplete="current-password"></label>';
   const code = '<label class="field">Mã vào Góc của con<input name="code" required minlength="8" maxlength="8" pattern="[A-Za-z0-9]{8}" autocapitalize="characters" autocomplete="one-time-code"></label>';
   return `<div class="login-layout">
-    <div class="login-intro"><span class="brand-mark" aria-hidden="true">og</span><strong>OpenGuard Kids</strong><h2>Thời gian dùng máy của con</h2><p>Phụ huynh đặt quy tắc. Con xem giờ còn lại và gửi yêu cầu khi cần.</p></div>
+    <div class="login-intro"><span class="brand-mark" aria-hidden="true">og</span><strong>OpenGuard Kids</strong><h2>Thời gian dùng máy của con</h2></div>
     <section class="panel login-panel"><h2>Đăng nhập</h2>
       ${demo ? '<p class="panel-subtitle">Bản xem thử dùng hồ sơ và dữ liệu mô phỏng.</p>' : `<div class="tabs login-tabs" role="group" aria-label="Chọn lối vào"><button type="button" data-action="login-parent" aria-pressed="${!child}" class="${!child ? 'active' : ''}">Phụ huynh</button><button type="button" data-action="login-child" aria-pressed="${child}" class="${child ? 'active' : ''}">Góc của con</button></div>`}
       <form id="login-form">${!demo && child ? code : credentials}<p id="login-error" class="login-error" role="alert" hidden></p><button class="button primary" type="submit">${!demo && child ? 'Vào Góc của con' : 'Đăng nhập'}</button></form>
@@ -407,6 +409,7 @@ function render() {
   const [title, description] = titles[state.page];
   $('#page-title').textContent = title;
   $('#page-description').textContent = description;
+  $('#page-description').hidden = !description;
   $('#breadcrumb-current').textContent = title;
   document.title = `${title} · OpenGuard Kids`;
   document.body.classList.toggle('login-page', state.page === 'login');
@@ -471,6 +474,7 @@ async function load() {
   const results = await Promise.allSettled(operations.map(([, url]) => api.request(url)));
   if (current !== generation) return;
   state.warnings = [];
+  state.policyMissing = false;
   for (let index = 0; index < results.length; index++) {
     const [key] = operations[index], result = results[index];
     if (key === 'context') {
@@ -478,6 +482,10 @@ async function load() {
     } else if (result.status === 'fulfilled') {
       state[key] = ['requests', 'audit', 'devices'].includes(key) ? result.value.items : result.value;
       if (key === 'audit') state.auditCursor = result.value.next_cursor;
+    } else if (key === 'policy' && result.reason instanceof ApiError &&
+               result.reason.status === 404) {
+      state.policy = null;
+      state.policyMissing = state.principal?.role === 'parent';
     } else {
       state[key] = ['requests', 'audit', 'devices'].includes(key) ? [] : null;
       state.warnings.push(`${({report:'Báo cáo',todayReport:'Báo cáo hôm nay',policy:'Chính sách',requests:'Yêu cầu',audit:'Nhật ký',devices:'Thiết bị'})[key]} chưa tải được.`);
@@ -823,7 +831,7 @@ document.addEventListener('submit', async event => {
         method: 'PUT',
         body: state.draft,
         headers: {
-          'If-Match': `"${state.policy.version}"`
+          'If-Match': `"${state.policy?.version ?? 0}"`
         }
       });
       state.dirty = false;
@@ -1020,7 +1028,7 @@ async function start() {
       return;
     }
     $('#connection-error').hidden = false;
-    $('#connection-error').innerHTML = `<h2>Chưa kết nối được dữ liệu gia đình</h2><p>${e(error.message)}</p><p>Giao diện đã sẵn sàng. Kiểm tra máy chủ hoặc dùng bản xem thử để khám phá các màn hình.</p>`;
+    $('#connection-error').innerHTML = `<h2>Chưa tải được dữ liệu</h2><p>${e(error.message)}</p>`;
   }
 }
 start();

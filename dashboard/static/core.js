@@ -42,6 +42,29 @@ export function reportCSV(report) {
   return '\ufeff' + rows.map(row => row.map(cell).join(',')).join('\r\n');
 }
 
+export function initialPolicy() {
+  return {
+    schema_version: '1.0',
+    quota: {weekday_sec: 7200, weekend_sec: 9000},
+    schedule: {
+      timezone: 'Asia/Ho_Chi_Minh',
+      allowed: Array.from({length: 7}, () =>
+        Array.from({length: 48}, (_, slot) => slot >= 14 && slot < 42))
+    },
+    app_rules: [],
+    domain_rules: [],
+    category_rules: [
+      {category: 'education', action: 'allow'},
+      {category: 'entertainment', action: 'allow'},
+      {category: 'social', action: 'block'},
+      {category: 'games', action: 'block'},
+      {category: 'age_inappropriate', action: 'block'},
+      {category: 'unclassified', action: 'block'}
+    ],
+    safesearch: true
+  };
+}
+
 export class ApiError extends Error {
   constructor(status, message) {
     super(message);
