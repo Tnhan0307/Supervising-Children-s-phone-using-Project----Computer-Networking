@@ -2,13 +2,21 @@
 
 Đồ án Mạng máy tính cho nhóm 3 người. Hỗ trợ phụ huynh đồng hành cùng trẻ trên máy Windows lab có sự đồng ý và giao diện minh bạch.
 
+## Chạy demo web trên Windows
+
+1. Cài Python 3.11 trở lên. Cần Internet ở lần đầu để tải thư viện.
+2. Clone hoặc giải nén repo, rồi mở [Chay-demo.cmd](Chay-demo.cmd) trong thư mục gốc. Cũng có thể chạy `.\Chay-demo.cmd` từ terminal tại thư mục này.
+3. Mở link terminal in ra. Chọn **Phụ huynh** và nhập tên đăng nhập, mật khẩu hiển thị ngay bên dưới link.
+
+Demo chạy trên server và SQLite cục bộ với dữ liệu mẫu được tạo mới mỗi lần mở. Để thử **Góc của con**, phụ huynh vào **Thiết bị → Tạo mã vào Góc của con**, rồi mở trang đăng nhập trong cửa sổ riêng tư và nhập mã vừa tạo. Để chạy agent thật, xem [hướng dẫn cài trên Windows lab](agent/INSTALL_WINDOWS.md).
+
 ## Trạng thái hiện tại
 
 Phần người 3 đã có dashboard phụ huynh, góc của con, form luật/lịch, yêu cầu có lý do, báo cáo/CSV/in PDF, lịch sử thay đổi, tray UI/IPC client và thuật toán reporting. Có preview loopback riêng với dữ liệu hư cấu để thao tác. Nền kem, chữ đen Segoe UI Semibold/Bold, burgundy `#800020`, nút nổi và sidebar thu gọn.
 
-Server auth/DB/DNS, Windows Service/enforcement và IPC server vẫn cần N1/N2 hiện thực/tích hợp. Route control còn stub trả `501 NOT_IMPLEMENTED`; reporting có logic thật nhưng live vẫn cần adapter/auth N1. `/healthz` chưa xác nhận hệ thống nghiệp vụ sẵn sàng. Tray native chưa kiểm chứng với service thật. Dataset có 246 ứng viên, còn chờ duyệt nội dung và đo DNS thực.
+Bản tích hợp chạy được đăng nhập, báo cáo và luồng gửi/duyệt yêu cầu qua server. DNS đã có bộ lọc và bài test logic. Phần nhận truy vấn DNS trong Windows Service và nghiệm thu trên máy Windows lab còn đang hoàn thiện.
 
-## Hướng dẫn chạy web trên Windows
+## Chạy giao diện preview
 
 Cần cài Python 3.11 trở lên. Mở thư mục repo trong File Explorer, gõ `powershell` vào thanh địa chỉ rồi nhấn Enter để mở PowerShell đúng thư mục. Nếu dùng GitHub Desktop, chọn **Repository → Open in Terminal**.
 
@@ -53,7 +61,7 @@ Nhấn **Ctrl+C** trong terminal đang chạy server để dừng web. Muốn m�
 
 Web dùng Jinja2 + JavaScript modules; tray dùng PySide6 trong user session. Named pipe live giữ hợp đồng kiểm tra peer của N1/N2 theo [DECISIONS](docs/DECISIONS.md).
 
-## Cài và kiểm tra khung
+## Chạy bộ kiểm thử
 
 Chạy PowerShell tại gốc repo, Python 3.11+ có trên PATH.
 
@@ -63,12 +71,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m tools.export_contracts
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m tools.check_scaffold
-.\.venv\Scripts\python.exe -m uvicorn server.app:create_app --factory --host 127.0.0.1 --port 8000
 ```
-
-Mở `http://127.0.0.1:8000/docs` để xem hợp đồng và `http://127.0.0.1:8000/openapi.json` để lấy schema sinh từ source. Server loopback HTTP trên đây chỉ phục vụ kiểm tra khung, chưa đáp ứng TLS/bảo mật của sản phẩm cuối.
-
-Sao chép `.env.example` thành `.env` để nhóm điền sau khi hiện thực config loader. App khung chưa đọc env, tạo DB hay cài dịch vụ. Các secrets trong file mẫu đang để trống. Người 2 sẽ bổ sung hướng dẫn `pip install -r agent/requirements.txt` từ gốc repo khi bắt đầu Windows adapter. Extra `proxy` chỉ cài khi nhóm chọn triển khai phần thưởng và đã kiểm tra phiên bản công cụ.
 
 ## Bắt đầu theo người
 
@@ -94,5 +97,3 @@ Sao chép `.env.example` thành `.env` để nhóm điền sau khi hiện thực
 - [Proxy HTTP/HTTPS mở rộng](docs/PROXY_EXTENSION.md)
 - [Khung báo cáo chính](docs/REPORT_OUTLINE.md), [phụ lục M1-M6](docs/TECHNICAL_REPORT.md), [checklist video](demo/README.md)
 - [Quyền riêng tư](docs/PRIVACY.md), [bản dành cho trẻ](docs/PRIVACY_CHILD.md), [threat model](docs/THREATMODEL.md), [sử dụng AI](docs/AI_USAGE.md)
-
-Hạn nhóm cung cấp là 24/12/2026, giờ nộp cần xác nhận từ lớp. Mục tiêu nội bộ 23/12 chốt bản. Tài khoản demo, dữ liệu thật, ảnh kết quả, báo cáo DOCX/PDF và video MP4 sẽ do nhóm bổ sung sau khi hiện thực.
