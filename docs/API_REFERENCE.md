@@ -4,14 +4,14 @@ Tạo lại bằng `python -m tools.export_contracts`. Ví dụ là fixture, ch�
 
 | Method/path | Owner | Caller | Auth và ownership | Input -> Output |
 |---|---|---|---|---|
-| `POST /api/v1/auth/login` | N1 | dashboard | public; Tạo cookie session; rate limit IP; chưa có auth | LoginInput -> ParentSession |
+| `POST /api/v1/auth/login` | N1 | dashboard | public; Tạo cookie session; rate limit IP; scrypt + lockout 5 lần sai/15 phút | LoginInput -> ParentSession |
 | `GET /api/v1/auth/session` | N1 | dashboard | viewer; Session server-side; role và child scope | Không body -> ParentSession |
 | `POST /api/v1/auth/logout` | N1 | dashboard/child-view | viewer; Hủy session phía server và cookie; CSRF | Không body -> Done |
 | `POST /api/v1/auth/device/refresh` | N1 | agent | public; Refresh rotation, device binding, revoke; retry cùng key | RefreshInput -> DeviceCredentials |
 | `POST /api/v1/auth/child-session` | N1 | tray handoff | public; Mã child-view do parent tạo; 8 ký tự, TTL 600s; namespace khác mã enroll thiết bị | ChildSessionInput -> ParentSession |
 | `POST /api/v1/children` | N1 | dashboard | parent; parent_id lấy từ principal | ChildInput -> Child |
 | `GET /api/v1/children` | N1 | dashboard | parent; Chỉ children thuộc parent | Không body -> ChildList |
-| `GET /api/v1/children/{child_id}/devices` | N1 | dashboard | parent; Query theo parent_id và child_id | Không body -> DeviceList |
+| `GET /api/v1/children/{child_id}/devices` | N1 | dashboard/child-view | viewer; Chỉ đọc thiết bị thuộc hồ sơ mà phiên được phép xem | Không body -> DeviceList |
 | `POST /api/v1/children/{child_id}/enrollment-codes` | N1 | dashboard | parent; Mã enroll 8 ký tự, 600 giây, dùng một lần | Không body -> EnrollmentCode |
 | `POST /api/v1/children/{child_id}/view-codes` | N1 | dashboard | parent; Mã child-view 8 ký tự, 600 giây, dùng một lần, giới hạn đúng child | Không body -> EnrollmentCode |
 | `POST /api/v1/enroll` | N1 | agent | public; Rate limit; tiêu thụ mã và lưu consent trong một transaction | EnrollmentInput -> DeviceCredentials |
@@ -39,7 +39,7 @@ Tạo lại bằng `python -m tools.export_contracts`. Ví dụ là fixture, ch�
 
 ## POST /api/v1/auth/login
 
-Owner N1. Caller dashboard. Auth `public`. Tạo cookie session; rate limit IP; chưa có auth.
+Owner N1. Caller dashboard. Auth `public`. Tạo cookie session; rate limit IP; scrypt + lockout 5 lần sai/15 phút.
 
 Timeout 10s. Retry/idempotency — Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After. Schema 1.0.
 
@@ -70,7 +70,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -128,7 +128,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -196,7 +196,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -243,7 +243,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -294,7 +294,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -365,7 +365,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -444,7 +444,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -468,7 +468,7 @@ Status/error đã khai báo
 
 ## GET /api/v1/children/{child_id}/devices
 
-Owner N1. Caller dashboard. Auth `parent`. Query theo parent_id và child_id.
+Owner N1. Caller dashboard/child-view. Auth `viewer`. Chỉ đọc thiết bị thuộc hồ sơ mà phiên được phép xem.
 
 Timeout 10s. Retry/idempotency — Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After. Schema 1.0.
 
@@ -539,7 +539,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -619,7 +619,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -689,7 +689,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -738,7 +738,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -786,7 +786,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -860,7 +860,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -1344,7 +1344,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -1817,7 +1817,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -2268,7 +2268,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -2742,7 +2742,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -2827,7 +2827,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -2907,7 +2907,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -2982,7 +2982,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3042,7 +3042,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3137,7 +3137,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3228,7 +3228,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3319,7 +3319,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3398,7 +3398,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3884,7 +3884,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -3959,7 +3959,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -4022,7 +4022,7 @@ Body request minh họa
 }
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {
@@ -4330,7 +4330,7 @@ Body request minh họa
 null
 ```
 
-Response 200 minh họa. Route đang chờ hiện thực, trả501.
+Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 để chạy live.
 
 ```json
 {

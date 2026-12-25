@@ -528,9 +528,9 @@ def get_children(
     tags=['control'], operation_id='get_children_child_id_devices',
     responses=ERROR_RESPONSES,
     openapi_extra={'x-contract': {'owner': 'N1',
-                'caller': 'dashboard',
-                'auth': 'parent',
-                'checks': 'Query theo parent_id và child_id',
+                'caller': 'dashboard/child-view',
+                'auth': 'viewer',
+                'checks': 'Chỉ đọc thiết bị thuộc hồ sơ mà phiên được phép xem',
                 'timeout_sec': 10,
                 'retry': 'Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không '
                          'retry 4xx trừ 429 Retry-After',
@@ -538,13 +538,13 @@ def get_children(
                 'implemented': True}})
 def get_children_child_id_devices(
     child_id: UUID,
-    principal: m.Principal = Depends(require_parent),
+    principal: m.Principal = Depends(require_viewer),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
     session: Session = Depends(get_db_session),
 ):
     child = owned_child(session, principal, child_id)
-    scope = f"devices:{principal.parent_id}:{child_id}"
+    scope = f"devices:{principal.actor_id}:{child_id}"
     cursor_data = decode_cursor(cursor, scope)
     query = select(DeviceRow).where(DeviceRow.child_id == child.child_id)
     if cursor_data is not None:

@@ -245,8 +245,3 @@ def get_scoped_session(
     session: Session = Depends(get_db_session),
 ) -> ScopedSession:
     return ServerScopedSession(session)
-
-
-
-def get_scoped_session(principal=Depends(require_reader)) -> ScopedSession:
-    pending("N1", "SQLAlchemy session có scope; giao diện cho N3")

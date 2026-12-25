@@ -190,6 +190,18 @@ def test_full_child_enroll_policy_audit_flow(live):
     r_audit_child = child_client.get(f"/api/v1/children/{child_id}/audit")
     assert r_audit_child.status_code == 200
     assert r_audit_child.json()["items"][0]["source_ip"] == "[redacted]"
+    child_devices = child_client.get(f"/api/v1/children/{child_id}/devices")
+    assert child_devices.status_code == 200
+    assert [item["device_id"] for item in child_devices.json()["items"]] == [device_id]
+    other_child_id = r_child2.json()["child_id"]
+    assert child_client.get(f"/api/v1/children/{other_child_id}/devices").status_code == 404
+
+    report_url = f"/api/v1/children/{child_id}/reports"
+    report_range = {"start_day": "2026-12-25", "end_day": "2026-12-25"}
+    parent_report = client.get(report_url, params=report_range)
+    child_report = child_client.get(report_url, params=report_range)
+    assert parent_report.status_code == child_report.status_code == 200
+    assert parent_report.json() == child_report.json()
 
     # Parent B cannot access Parent A's child (IDOR -> 404).
     b_client = TestClient(client.app)

@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "OpenGuard Kids - contract scaffold",
-    "description": "Chỉ bộ khung. Nghiệp vụ chưa hiện thực trả 501.",
+    "title": "OpenGuard Kids API",
+    "description": "API điều khiển, đồng bộ chính sách, sự kiện và báo cáo cho OpenGuard Kids.",
     "version": "1.0.0"
   },
   "paths": {
@@ -141,11 +141,11 @@
           "owner": "N1",
           "caller": "dashboard",
           "auth": "public",
-          "checks": "Tạo cookie session; rate limit IP; chưa có auth",
+          "checks": "Tạo cookie session; rate limit IP; scrypt + lockout 5 lần sai/15 phút",
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -289,7 +289,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -443,7 +443,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -586,7 +586,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -729,7 +729,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -893,7 +893,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       },
       "get": {
@@ -1063,7 +1063,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1239,13 +1239,13 @@
         },
         "x-contract": {
           "owner": "N1",
-          "caller": "dashboard",
-          "auth": "parent",
-          "checks": "Query theo parent_id và child_id",
+          "caller": "dashboard/child-view",
+          "auth": "viewer",
+          "checks": "Chỉ đọc thiết bị thuộc hồ sơ mà phiên được phép xem",
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1409,7 +1409,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1573,7 +1573,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1716,7 +1716,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -1854,7 +1854,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2018,7 +2018,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2201,7 +2201,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       },
       "get": {
@@ -2353,7 +2353,7 @@
           "timeout_sec": 10,
           "retry": "GET retry 1/2/4s; không ghi dữ liệu",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2491,7 +2491,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2649,7 +2649,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2807,7 +2807,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -2981,7 +2981,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3149,7 +3149,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3307,7 +3307,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3489,7 +3489,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       },
       "post": {
@@ -3658,7 +3658,7 @@
           "timeout_sec": 10,
           "retry": "Cùng Idempotency-Key và request_id",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -3842,7 +3842,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -4011,7 +4011,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -4175,7 +4175,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -4339,7 +4339,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -4497,7 +4497,7 @@
           "timeout_sec": 10,
           "retry": "Đọc retry 1/2/4s+jitter; ghi retry cùng Idempotency-Key; không retry 4xx trừ 429 Retry-After",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
@@ -5144,14 +5144,14 @@
           "timeout_sec": 10,
           "retry": "GET retry 1/2/4s",
           "schema_version": "1.0",
-          "implemented": false
+          "implemented": true
         }
       }
     },
     "/healthz": {
       "get": {
         "tags": [
-          "scaffold"
+          "health"
         ],
         "summary": "Health",
         "operationId": "health_healthz_get",
