@@ -1,0 +1,22 @@
+fastapi<1,>=0.115
+pydantic<3,>=2.10
+sqlalchemy<3,>=2
+uvicorn<1,>=0.30
+jinja2<4,>=3.1
+rfc8785<1,>=0.1
+tzdata>=2024.1
+reportlab<5,>=4
+
+[dev]
+pytest<10,>=8
+httpx<1,>=0.27
+
+[proxy]
+mitmproxy<13,>=11
+
+[windows]
+psutil<8,>=6
+PySide6<7,>=6.7
+
+[windows:sys_platform == "win32"]
+pywin32>=306

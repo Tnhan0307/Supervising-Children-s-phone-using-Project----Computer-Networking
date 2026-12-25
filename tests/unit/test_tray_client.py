@@ -96,13 +96,17 @@ def test_preview_channel_returns_typed_status_and_records_request(tmp_path):
     from dashboard.demo_store import CHILD_IDS
 
     child = str(CHILD_IDS[0])
-    view = http.get(f"/api/v1/children/{child}/policy").json()
+    parent = TestClient(http.app)
+    parent_session = parent.post("/api/v1/auth/login", json={
+        "username": "phuhuynh", "password": "OpenGuardParent",
+    }).json()
+    view = parent.get(f"/api/v1/children/{child}/policy").json()
     view["policy"]["quota"]["weekday_sec"] += 600
-    result = http.put(
+    result = parent.put(
         f"/api/v1/children/{child}/policy",
         json=view["policy"],
         headers={
-            "X-CSRF-Token": client.channel.csrf,
+            "X-CSRF-Token": parent_session["csrf_token"],
             "Idempotency-Key": str(uuid4()),
             "If-Match": f'"{view["version"]}"',
         },

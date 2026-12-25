@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: openguard-kids
+Version: 0.1.0
+Summary: OpenGuard Kids - dashboard, reporting và hợp đồng agent/server
+Requires-Python: >=3.11
+Requires-Dist: fastapi<1,>=0.115
+Requires-Dist: pydantic<3,>=2.10
+Requires-Dist: sqlalchemy<3,>=2
+Requires-Dist: uvicorn<1,>=0.30
+Requires-Dist: jinja2<4,>=3.1
+Requires-Dist: rfc8785<1,>=0.1
+Requires-Dist: tzdata>=2024.1
+Requires-Dist: reportlab<5,>=4
+Provides-Extra: dev
+Requires-Dist: pytest<10,>=8; extra == "dev"
+Requires-Dist: httpx<1,>=0.27; extra == "dev"
+Provides-Extra: windows
+Requires-Dist: pywin32>=306; sys_platform == "win32" and extra == "windows"
+Requires-Dist: psutil<8,>=6; extra == "windows"
+Requires-Dist: PySide6<7,>=6.7; extra == "windows"
+Provides-Extra: proxy
+Requires-Dist: mitmproxy<13,>=11; extra == "proxy"

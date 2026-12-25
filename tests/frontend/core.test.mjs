@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ApiClient, escapeHTML, duration, dateRange, reportCSV} from '../../dashboard/static/core.js';
+import {groupUsageByWeek} from '../../dashboard/static/charts.js';
 
 test('escape HTML, duration and inclusive date ranges',()=>{
   assert.equal(escapeHTML('<img onerror="x">'), '&lt;img onerror=&quot;x&quot;&gt;');
@@ -11,6 +12,21 @@ test('CSV protects spreadsheet formula injection',()=>{
   const csv=reportCSV({child_id:'id',timezone:'UTC',days:[],top_apps:[{subject:'=HYPERLINK("bad")',duration_sec:60}],top_domains:[]});
   assert.ok(csv.startsWith('\ufeff'));
   assert.ok(csv.includes("'=HYPERLINK"));
+});
+test('weekly totals split on Monday and keep the selected dates across years', () => {
+  const rows = [
+    {day: '2026-12-27', active_sec: 60, blocked_count: 1},
+    {day: '2026-12-28', active_sec: 180, blocked_count: 0},
+    {day: '2026-12-31', active_sec: 120, blocked_count: 2},
+    {day: '2027-01-01', active_sec: 240, blocked_count: 3},
+    {day: '2027-01-04', active_sec: 0, blocked_count: 0},
+  ];
+  assert.deepEqual(groupUsageByWeek(rows), [
+    {day: '2026-12-27', end_day: '2026-12-27', active_sec: 60, blocked_count: 1},
+    {day: '2026-12-28', end_day: '2027-01-01', active_sec: 540, blocked_count: 5},
+    {day: '2027-01-04', end_day: '2027-01-04', active_sec: 0, blocked_count: 0},
+  ]);
+  assert.deepEqual(groupUsageByWeek([]), []);
 });
 test('write retry preserves idempotency key and sends CSRF',async()=>{
   const calls=[];

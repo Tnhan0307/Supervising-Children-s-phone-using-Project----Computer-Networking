@@ -40,10 +40,8 @@ class PreviewAPIChannel:
     def exchange(self, frame):
         request = IPCRequest.model_validate_json(frame[4:])
         if self.csrf is None:
-            self.csrf = self.get("/auth/session")["csrf_token"]
-        # Chỉ dùng trong preview: profile đầu tiên giống lựa chọn khởi tạo của web.
-        child = self.get("/children")["items"][0]
-        child_id = child["child_id"]
+            self.login()
+        child_id = self.child_id
         base = f"/children/{child_id}"
         if request.method == "ui_presence":
             result = Done(completed=True)
@@ -88,8 +86,8 @@ class PreviewAPIChannel:
         else:
             device = self.get(base + "/devices")["items"][0]["device_id"]
             response = self.client.post(
-                "/api/v1/devices/" + device + "/requests",
-                json=request.child_request.model_dump(mode="json"),
+                "/api/v1" + base + "/requests",
+                json={**request.child_request.model_dump(mode="json"), "device_id": device},
                 headers={
                     "X-CSRF-Token": self.csrf,
                     "Idempotency-Key": str(request.request_id),
@@ -103,3 +101,13 @@ class PreviewAPIChannel:
             .encode("utf-8")
         )
         return struct.pack("<I", len(payload)) + payload
+
+    def login(self):
+        response = self.client.post(
+            "/api/v1/auth/login",
+            json={"username": "con", "password": "OpenGuardChild"},
+        )
+        response.raise_for_status()
+        session = response.json()
+        self.csrf = session["csrf_token"]
+        self.child_id = session["principal"]["child_ids"][0]

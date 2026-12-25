@@ -3,6 +3,34 @@ import {
   duration
 } from './core.js';
 
+export function groupUsageByWeek(days) {
+  const weeks = new Map();
+  for (const day of days) {
+    // Báo cáo đã chia theo ngày tại múi giờ của hồ sơ.
+    const monday = new Date(`${day.day}T12:00:00Z`);
+    monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+    const key = monday.toISOString().slice(0, 10);
+    if (!weeks.has(key)) {
+      weeks.set(key, {day: day.day, end_day: day.day, active_sec: 0, blocked_count: 0});
+    }
+    const week = weeks.get(key);
+    week.end_day = day.day;
+    week.active_sec += day.active_sec;
+    week.blocked_count += day.blocked_count;
+  }
+  return [...weeks.values()];
+}
+
+const dateFormat = new Intl.DateTimeFormat('vi-VN', {
+  day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC'
+});
+
+export function usagePeriodLabel(point) {
+  const start = dateFormat.format(new Date(`${point.day}T12:00:00Z`));
+  if (!point.end_day || point.end_day === point.day) return start;
+  return `${start} – ${dateFormat.format(new Date(`${point.end_day}T12:00:00Z`))}`;
+}
+
 export function drawUsage(canvas, days, mode = 'combined') {
   const context = canvas.getContext('2d');
   const parent = canvas.parentElement;
@@ -20,13 +48,14 @@ export function drawUsage(canvas, days, mode = 'combined') {
     canvas.height = height * ratio;
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, width, height);
-    const left = 37,
+    const left = 46,
       bottom = 32,
       top = 12,
       right = 16;
     const chartWidth = width - left - right,
       chartHeight = height - top - bottom;
     const maxMinutes = Math.max(60, Math.ceil(Math.max(0, ...days.map(day => day.active_sec / 60)) / 60) * 60);
+    const weekly = days.some(day => day.end_day);
     const printMode = window.matchMedia('print').matches;
     context.font = '600 12px Segoe UI, sans-serif';
     context.textAlign = 'right';
@@ -39,7 +68,10 @@ export function drawUsage(canvas, days, mode = 'combined') {
       context.lineTo(width - right, y);
       context.stroke();
       context.fillStyle = printMode ? '#555' : '#756c67';
-      context.fillText(`${Math.round(maxMinutes * (1 - index / 3))}p`, left - 9, y + 4);
+      const minutes = Math.round(maxMinutes * (1 - index / 3));
+      const tick = minutes > 0 && minutes % 60 === 0 && maxMinutes >= 180
+        ? `${minutes / 60}h` : `${minutes}p`;
+      context.fillText(tick, left - 9, y + 4);
     }
     context.setLineDash([]);
     const step = chartWidth / Math.max(days.length, 1);
@@ -51,7 +83,9 @@ export function drawUsage(canvas, days, mode = 'combined') {
         context.fillStyle = printMode ? '#555' : '#756c67';
         context.textAlign = 'center';
         const date = new Date(`${day.day}T12:00:00Z`);
-        const label = days.length <= 7 ? ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][date.getUTCDay()] : `${date.getUTCDate()}/${date.getUTCMonth() + 1}`;
+        const label = !weekly && days.length <= 7
+          ? ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][date.getUTCDay()]
+          : `${date.getUTCDate()}/${date.getUTCMonth() + 1}`;
         context.fillText(label, x, height - 10);
       }
       return {
@@ -110,12 +144,13 @@ export function drawUsage(canvas, days, mode = 'combined') {
     const bar = points.reduce((nearest,point)=>Math.abs(point.x-x)<Math.abs((nearest?.x ?? Infinity)-x)?point:nearest,null);
     tooltip.hidden = !bar;
     if (bar) {
-      tooltip.replaceChildren(document.createTextNode(new Date(`${bar.day.day}T12:00:00Z`).toLocaleDateString('vi-VN')));
+      tooltip.replaceChildren(document.createTextNode(usagePeriodLabel(bar.day)));
       const value = document.createElement('strong');
       value.textContent = duration(bar.day.active_sec);
       tooltip.append(value);
-      tooltip.style.left = `${Math.min(parent.clientWidth - 145, Math.max(0, x - 50))}px`;
-      tooltip.style.top = `${Math.max(0, bar.y - 58)}px`;
+      const maxLeft = Math.max(0, parent.clientWidth - tooltip.offsetWidth);
+      tooltip.style.left = `${Math.min(maxLeft, Math.max(0, x - tooltip.offsetWidth / 2))}px`;
+      tooltip.style.top = `${Math.max(0, bar.y - tooltip.offsetHeight - 8)}px`;
     }
   });
   canvas.addEventListener('pointerleave', () => {

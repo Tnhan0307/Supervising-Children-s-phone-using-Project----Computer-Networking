@@ -10,7 +10,9 @@ import {
   reportCSV
 } from './core.js';
 import {
-  drawUsage
+  drawUsage,
+  groupUsageByWeek,
+  usagePeriodLabel
 } from './charts.js';
 
 const $ = selector => document.querySelector(selector);
@@ -29,6 +31,7 @@ const titles = {
 };
 const pages = {
   '/': 'overview',
+  '/parent': 'overview',
   '/reports': 'reports',
   '/policies': 'policies',
   '/requests': 'requests',
@@ -40,6 +43,7 @@ const pages = {
 };
 const state = {
   page: pages[location.pathname] || 'overview',
+  loginKind: 'parent',
   children: [],
   child: null,
   devices: [],
@@ -52,6 +56,7 @@ const state = {
   dirty: false,
   range: 7,
   chartMode: 'combined',
+  chartInterval: 'day',
   today: new Date().toLocaleDateString('en-CA'),
   requestTab: 'pending',
   bonuses: {},
@@ -117,11 +122,38 @@ function statsHTML() {
     ${metric('Yêu cầu chờ duyệt',`${pending().length}<span class="unit"> yêu cầu</span>`,'Lắng nghe điều con đang cần','♡')}</div>`;
 }
 
-function chartHTML() {
+function usagePoints() {
   const days = state.report?.days || [];
-  return `<section class="panel usage-panel"><div class="panel-heading chart-heading"><div><h2>Nhịp sử dụng mỗi ngày</h2><p>Thời gian dùng ứng dụng thực tế</p><strong class="chart-total">${e(fmt(sumUsed()))}<small>trong ${days.length} ngày đã chọn</small></strong></div><div class="chart-tools"><div class="chart-mode" role="group" aria-label="Kiểu biểu đồ">${[['combined','Kết hợp'],['bars','Cột'],['line','Đường']].map(([mode,label])=>`<button type="button" data-chart-mode="${mode}" aria-pressed="${state.chartMode===mode}" class="${state.chartMode===mode?'selected':''}">${label}</button>`).join('')}</div><span class="chart-legend"><i class="legend-dot"></i>Thời lượng mỗi ngày</span></div></div>
-    <div class="chart-container"><canvas data-chart="usage" role="img" aria-label="Biểu đồ thời lượng theo ngày. Mở bảng bên dưới để xem số liệu chi tiết."></canvas></div>
-    <details class="chart-details"><summary>Xem số liệu dạng bảng</summary><table class="data-table"><thead><tr><th>Ngày</th><th>Thời gian</th><th>Bị chặn</th></tr></thead><tbody>${days.map(day => `<tr><td>${e(day.day)}</td><td>${e(fmt(day.active_sec))}</td><td>${day.blocked_count}</td></tr>`).join('')}</tbody></table></details></section>`;
+  return state.chartInterval === 'week' ? groupUsageByWeek(days) : days;
+}
+
+function chartHTML() {
+  const points = usagePoints();
+  const weekly = state.chartInterval === 'week';
+  const interval = weekly ? 'tuần' : 'ngày';
+  return `<section class="panel usage-panel">
+    <div class="panel-heading chart-heading">
+      <div><h2>Thời gian sử dụng theo ${interval}</h2>
+        <p>${weekly ? 'Tuần tính từ thứ Hai đến Chủ nhật trong khoảng đã chọn' : 'Thời gian dùng ứng dụng thực tế'}</p>
+        <strong class="chart-total">${e(fmt(sumUsed()))}<small>trong ${state.report?.days.length ?? 0} ngày đã chọn</small></strong>
+      </div>
+      <div class="chart-tools">
+        <div class="chart-mode" role="group" aria-label="Gộp số liệu">
+          ${[['day','Theo ngày'],['week','Theo tuần']].map(([key,label]) => `<button type="button" data-chart-interval="${key}" aria-pressed="${state.chartInterval === key}" class="${state.chartInterval === key ? 'selected' : ''}">${label}</button>`).join('')}
+        </div>
+        <div class="chart-mode" role="group" aria-label="Kiểu biểu đồ">
+          ${[['combined','Kết hợp'],['bars','Cột'],['line','Đường']].map(([mode,label])=>`<button type="button" data-chart-mode="${mode}" aria-pressed="${state.chartMode===mode}" class="${state.chartMode===mode?'selected':''}">${label}</button>`).join('')}
+        </div>
+        <span class="chart-legend"><i class="legend-dot"></i>Thời lượng mỗi ${interval}</span>
+      </div>
+    </div>
+    <div class="chart-container"><canvas data-chart="usage" role="img" aria-label="Biểu đồ thời lượng theo ${interval}. Mở bảng bên dưới để xem số liệu chi tiết."></canvas></div>
+    <details class="chart-details"><summary>Xem số liệu dạng bảng</summary>
+      <table class="data-table"><thead><tr><th>${weekly ? 'Khoảng ngày' : 'Ngày'}</th><th>Thời gian</th><th>Bị chặn</th></tr></thead><tbody>
+        ${points.map(point => `<tr><td>${e(usagePeriodLabel(point))}</td><td>${e(fmt(point.active_sec))}</td><td>${point.blocked_count}</td></tr>`).join('')}
+      </tbody></table>
+    </details>
+  </section>`;
 }
 
 function todayUsed() {
@@ -148,15 +180,15 @@ function quotaHTML() {
     <p class="balanced-note">${demo?'Số liệu mô phỏng · chưa có bộ đếm trực tiếp':'Số liệu từ báo cáo · bộ đếm trực tiếp ở tray'}</p></section>`;
 }
 
-function appsHTML() {
-  const apps = state.report?.top_apps || [],
+function appsHTML(report = state.report) {
+  const apps = report?.top_apps || [],
     total = apps.reduce((sum, row) => sum + row.duration_sec, 0);
   return `<section class="panel"><div class="panel-heading"><h2>Ứng dụng thường dùng</h2><span class="panel-subtitle">Theo thời lượng</span></div>${apps.length?apps.map(app => `<div class="app-row"><span class="app-icon ${appClass(app.subject)}">${e(friendlyApp(app.subject).slice(0,1))}</span><div class="app-detail"><div class="app-name"><strong>${e(friendlyApp(app.subject))}</strong><span>${e(fmt(app.duration_sec))}</span></div><div class="mini-track"><i style="width:${Math.round(app.duration_sec/Math.max(total,1)*100)}%"></i></div></div></div>`).join(''):empty('Chưa có hoạt động','Ứng dụng đã dùng sẽ xuất hiện tại đây.')}</section>`;
 }
 
-function domainsHTML() {
-  const rows = state.report?.top_domains || [];
-  return `<section class="panel"><div class="panel-heading"><h2>Trang web thường gặp</h2></div>${rows.length?rows.slice(0,5).map(row => `<div class="domain-row"><span class="domain-name">${icon('globe')}${e(row.subject)}</span><small>${row.query_count} truy vấn</small></div>`).join(''):empty('Chưa có truy vấn','Tên miền sẽ xuất hiện khi có dữ liệu DNS.')}<p class="panel-subtitle">Số truy vấn DNS, không suy ra thời gian ở trên trang.</p></section>`;
+function domainsHTML(report = state.report) {
+  const rows = report?.top_domains || [];
+  return `<section class="panel"><div class="panel-heading"><h2>Top 10 tên miền</h2></div>${rows.length?rows.map(row => `<div class="domain-row"><span class="domain-name">${icon('globe')}${e(row.subject)}</span><small>${row.query_count} truy vấn</small></div>`).join(''):empty('Chưa có truy vấn','Tên miền sẽ xuất hiện khi có dữ liệu DNS.')}<p class="panel-subtitle">Số truy vấn DNS, không suy ra thời gian ở trên trang.</p></section>`;
 }
 const badge = status => `<span class="badge ${e(status)}">${({pending:'Chờ phản hồi',approved:'Đã đồng ý',denied:'Đã từ chối'})[status] || e(status)}</span>`;
 
@@ -233,8 +265,34 @@ function requestsHTML() {
   return `<div class="tabs" role="group" aria-label="Lọc yêu cầu">${[['pending','Chờ duyệt'],['approved','Đã đồng ý'],['denied','Đã từ chối'],['all','Tất cả']].map(([key,label])=>`<button class="${state.requestTab===key?'active':''}" data-tab="${key}" aria-pressed="${state.requestTab===key}">${label}</button>`).join('')}</div>${rows.length?rows.map(row=>`<article class="request-card"><span class="request-type">${icon('heart')}</span><div class="request-info"><h3>${e(requestTitle(row))}${badge(row.status)}</h3><p>${row.domain?`${e(row.domain)}<br>`:''}Lý do: ${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}${row.response_reason?`<br>Phản hồi: ${e(row.response_reason)}`:''}</p></div>${row.status==='pending'?`<div class="mini-request-actions"><button class="button primary" data-action="approve" data-id="${e(row.request_id)}">Đồng ý</button><button class="button secondary" data-action="deny" data-id="${e(row.request_id)}">Từ chối</button></div>`:''}</article>`).join(''):empty('Chưa có yêu cầu trong mục này','Khi con gửi một yêu cầu, bạn sẽ thấy nội dung và có thể phản hồi tại đây.')}`;
 }
 
+const deviceCommands = {
+  lock: {label: 'Khóa ngay', title: 'Gửi lệnh khóa máy?', kind: 'lock'},
+  unlock: {
+    label: 'Gỡ khóa',
+    title: 'Gỡ khóa do phụ huynh đặt?',
+    kind: 'unlock',
+    detail: 'Hạn mức và lịch sử dụng vẫn áp dụng. Con tự đăng nhập lại vào Windows nếu máy đang ở màn hình khóa.'
+  },
+  'add-time': {label: 'Thêm 15 phút', title: 'Thêm 15 phút?', kind: 'add_time', additional_sec: 900}
+};
+
 function devicesHTML() {
-  return `<div class="section-title"><div><h2>Các máy tính đã ghép</h2><p>${state.devices.length} thiết bị thuộc hồ sơ ${e(childName())}</p></div><button class="button primary" data-action="enroll">+ Ghép thiết bị</button></div><div class="device-grid">${state.devices.map(row=>`<section class="panel device-card"><div class="device-symbol">${icon('monitor')}</div><h3>${e(row.display_name)}</h3><div class="device-meta"><span class="badge ${row.revoked?'denied':'approved'}">${row.revoked?'Đã thu hồi':'Đã ghép'}</span><span>Policy v${row.policy_version}</span></div><p class="mono">${e(row.device_id)}</p><div class="device-actions" style="margin-top:20px">${row.revoked?'':`<button class="button secondary small" data-action="lock" data-device="${e(row.device_id)}">Khóa ngay</button><button class="button secondary small" data-action="add-time" data-device="${e(row.device_id)}">Thêm 15 phút</button><button class="text-button" data-action="revoke" data-device="${e(row.device_id)}">Thu hồi</button>`}</div><p class="panel-subtitle">${demo?'Thiết bị mô phỏng, thao tác chưa tác động tới máy thật.':'Trạng thái ghép thiết bị. Cần ACK để xác nhận lệnh đã áp dụng.'}</p></section>`).join('')}</div>${!state.devices.length?empty('Chưa có thiết bị','Tạo mã ghép rồi nhập mã trên máy tính của con.'):''}`;
+  const cards = state.devices.map(row => {
+    const actions = Object.entries(deviceCommands).map(([action, command]) =>
+      `<button class="button secondary small" data-action="${action}" data-device="${e(row.device_id)}">${e(command.label)}</button>`
+    ).join('');
+    return `<section class="panel device-card">
+      <div class="device-symbol">${icon('monitor')}</div><h3>${e(row.display_name)}</h3>
+      <div class="device-meta"><span class="badge ${row.revoked ? 'denied' : 'approved'}">${row.revoked ? 'Đã thu hồi' : 'Đã ghép'}</span><span>Policy v${row.policy_version}</span></div>
+      <p class="mono">${e(row.device_id)}</p>
+      ${row.revoked ? '' : `<div class="device-actions"><div class="device-command-buttons">${actions}</div>
+        <button class="text-button" data-action="revoke" data-device="${e(row.device_id)}">Thu hồi</button></div>`}
+      <p class="panel-subtitle">${demo ? 'Thiết bị mô phỏng.' : 'Agent sẽ gửi xác nhận khi xử lý lệnh.'}</p>
+    </section>`;
+  }).join('');
+  return `<div class="section-title"><div><h2>Các máy tính đã ghép</h2><p>${state.devices.length} thiết bị thuộc hồ sơ ${e(childName())}</p></div>
+    <button class="button primary" data-action="enroll">+ Ghép thiết bị</button></div>
+    ${cards ? `<div class="device-grid">${cards}</div>` : empty('Chưa có thiết bị','Tạo mã ghép rồi nhập mã trên máy tính của con.')}`;
 }
 
 function changeSummary(row) {
@@ -253,9 +311,56 @@ function changeSummary(row) {
   return changes.join(' · ') || 'Giữ nguyên cấu hình quy tắc';
 }
 
+function allowedHours(slots) {
+  const time = slot => `${String(Math.floor(slot / 2)).padStart(2, '0')}:${slot % 2 ? '30' : '00'}`;
+  const spans = [];
+  let start = null;
+  for (let slot = 0; slot <= slots.length; slot++) {
+    if (slots[slot] && start === null) start = slot;
+    if (!slots[slot] && start !== null) {
+      spans.push(`${time(start)}–${time(slot)}`);
+      start = null;
+    }
+  }
+  return spans.join(', ') || 'Không có giờ được phép';
+}
+
+function auditPolicyValues(policy) {
+  if (!policy) return {};
+  const ruleAction = rule => rule.action === 'block' ? 'Chặn' : 'Cho phép';
+  const list = (items, describe) => items.map(describe).join('\n') || 'Không có quy tắc riêng';
+  const weekdays = ['Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy', 'Chủ nhật'];
+  const values = {
+    'Hạn mức ngày thường': fmt(policy.quota.weekday_sec),
+    'Hạn mức cuối tuần': fmt(policy.quota.weekend_sec),
+    'SafeSearch': policy.safesearch ? 'Bật' : 'Tắt',
+    'Múi giờ của lịch': policy.schedule.timezone,
+    'Quy tắc ứng dụng': list(policy.app_rules, rule => `${ruleAction(rule)} ${rule.process_name} · ${rule.reason} (SHA-256: ${rule.executable_sha256})`),
+    'Quy tắc tên miền': list(policy.domain_rules, rule => `${ruleAction(rule)} ${rule.domain}${rule.include_subdomains ? ' và tên miền con' : ''} · ${rule.reason}`),
+    'Nhóm nội dung': list(policy.category_rules, rule => `${ruleAction(rule)} ${categories[rule.category] || rule.category}`),
+  };
+  policy.schedule.allowed.forEach((slots, index) => {
+    values[`Giờ được phép · ${weekdays[index]}`] = allowedHours(slots);
+  });
+  return values;
+}
+
+function auditDetailsHTML(row) {
+  const before = auditPolicyValues(row.policy_before);
+  const after = auditPolicyValues(row.policy_after);
+  const fields = [...new Set([...Object.keys(before), ...Object.keys(after)])];
+  const changed = fields.filter(field => before[field] !== after[field]);
+  if (!changed.length) return '';
+  return `<details class="audit-details"><summary>Xem quy tắc trước và sau</summary>
+    <table class="data-table"><thead><tr><th>Quy tắc</th><th>Trước</th><th>Sau</th></tr></thead><tbody>
+      ${changed.map(field => `<tr><th scope="row">${e(field)}</th><td>${e(before[field] ?? '—')}</td><td>${e(after[field] ?? '—')}</td></tr>`).join('')}
+    </tbody></table>
+  </details>`;
+}
+
 function auditHTML(child = false) {
   child ||= state.principal?.role === 'child-view';
-  return `<section class="panel"><div class="panel-heading"><div><h2>${child?'Những điều người lớn đã thay đổi':'Mọi thay đổi đều có dấu vết'}</h2><p>${child?'Con có quyền biết các quy tắc áp dụng với mình.':'Nội dung được ghi nhận từ nhật ký máy chủ.'}</p></div></div>${state.audit.length?state.audit.map(row=>`<article class="timeline-item"><time>${e(new Date(row.ts).toLocaleString('vi-VN'))}</time><h3>Phụ huynh cập nhật quy tắc</h3><span class="change-chip">${e(changeSummary(row))}</span>${child?'':`<p>Người thực hiện <span class="mono">${e(row.actor_id)}</span> · IP ${e(row.source_ip)}</p>`}</article>`).join(''):empty('Chưa có thay đổi nào','Khi quy tắc được cập nhật, lịch sử sẽ xuất hiện ở đây.')}${state.auditCursor?'<button class="button secondary" data-action="more-audit">Xem thêm</button>':''}</section>`;
+  return `<section class="panel"><div class="panel-heading"><div><h2>${child?'Những điều người lớn đã thay đổi':'Mọi thay đổi đều có dấu vết'}</h2><p>${child?'Con có quyền biết các quy tắc áp dụng với mình.':'Nội dung được ghi nhận từ nhật ký máy chủ.'}</p></div></div>${state.audit.length?state.audit.map(row=>`<article class="timeline-item"><time>${e(new Date(row.ts).toLocaleString('vi-VN'))}</time><h3>Phụ huynh cập nhật quy tắc</h3><span class="change-chip">${e(changeSummary(row))}</span>${child?'':`<p>Người thực hiện <span class="mono">${e(row.actor_id)}</span> · IP ${e(row.source_ip)}</p>`}${auditDetailsHTML(row)}</article>`).join(''):empty('Chưa có thay đổi nào','Khi quy tắc được cập nhật, lịch sử sẽ xuất hiện ở đây.')}${state.auditCursor?'<button class="button secondary" data-action="more-audit">Xem thêm</button>':''}</section>`;
 }
 
 function privacyHTML() {
@@ -264,18 +369,38 @@ function privacyHTML() {
 
 function childHTML() {
   const remaining = !state.todayReport || todayQuota() === null ? null : Math.max(0, todayQuota() - todayUsed());
-  return `<section class="child-hero"><div><h2>Hôm nay của ${e(childName())}</h2><p>${remaining===null?'Con có thể xem thời gian đã sử dụng ở bên dưới.':`Con còn ${e(fmt(remaining))} theo báo cáo hôm nay.`} Dành chút thời gian nghỉ mắt và làm điều con thích nhé.</p><button class="button" data-action="ask-time">Con muốn xin thêm giờ</button></div></section>
-    <div class="section-grid child-section">${chartHTML()}${quotaHTML()}</div><div class="settings-grid">${appsHTML()}<section class="panel"><div class="panel-heading"><h2>Con có điều muốn nói?</h2></div><p class="dialog-copy">Nếu một trang học tập bị chặn nhầm, con có thể gửi yêu cầu để phụ huynh xem lại.</p><button class="button secondary" data-action="wrong-block">Báo trang bị chặn nhầm</button><div class="rule-divider"></div><h3>Phản hồi dành cho con</h3>${state.requests.slice(0,4).map(row=>`<div class="request-mini"><div class="request-mini-title">${e(requestTitle(row))}${badge(row.status)}</div><p>Lý do con gửi: ${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}<br>Phản hồi: ${e(row.response_reason||'Đang chờ phụ huynh phản hồi.')}</p></div>`).join('')||'<p class="panel-subtitle">Con chưa gửi yêu cầu nào.</p>'}</section></div><div style="margin-top:22px">${auditHTML(true)}</div>`;
+  const used = state.todayReport ? fmt(todayUsed()) : '—';
+  return `<section class="child-hero"><div><h2>Hôm nay của ${e(childName())}</h2>
+    <div class="child-balances"><div><span>Đã dùng</span><strong>${e(used)}</strong></div><div><span>Còn lại</span><strong>${remaining === null ? '—' : e(fmt(remaining))}</strong></div></div>
+    <div class="child-actions"><button class="button primary" data-action="ask-time">Con muốn xin thêm giờ</button><button class="button secondary" data-action="wrong-block">Báo trang bị chặn nhầm</button></div></div></section>
+    <div class="settings-grid child-section">${appsHTML(state.todayReport)}${domainsHTML(state.todayReport)}</div>
+    <div class="section-grid child-section">${chartHTML()}<section class="panel"><div class="panel-heading"><h2>Phản hồi dành cho con</h2></div>${state.requests.slice(0,4).map(row=>`<div class="request-mini"><div class="request-mini-title">${e(requestTitle(row))}${badge(row.status)}</div><p>Lý do con gửi: ${e(row.reason || 'Chưa có lý do trong yêu cầu cũ.')}<br>Phản hồi: ${e(row.response_reason||'Đang chờ phụ huynh phản hồi.')}</p></div>`).join('')||'<p class="panel-subtitle">Con chưa gửi yêu cầu nào.</p>'}</section></div>
+    <div class="child-section">${auditHTML(true)}</div>`;
 }
 
 function loginHTML() {
-  return `<section class="panel login-panel"><h2>Đăng nhập phụ huynh</h2><p class="panel-subtitle">Dùng tài khoản do nhóm thiết lập trên máy chủ.</p><form id="login-form"><label class="field">Tên đăng nhập<input name="username" required autocomplete="username"></label><label class="field">Mật khẩu<input name="password" type="password" minlength="10" required autocomplete="current-password"></label><button class="button primary" type="submit">Đăng nhập</button></form></section>`;
+  const child = state.loginKind === 'child';
+  const credentials = '<label class="field">Tên đăng nhập<input name="username" required maxlength="100" autocomplete="username"></label><label class="field">Mật khẩu<input name="password" type="password" minlength="10" maxlength="1024" required autocomplete="current-password"></label>';
+  const code = '<label class="field">Mã vào Góc của con<input name="code" required minlength="8" maxlength="8" pattern="[A-Za-z0-9]{8}" autocapitalize="characters" autocomplete="one-time-code"></label>';
+  return `<div class="login-layout">
+    <div class="login-intro"><span class="brand-mark" aria-hidden="true">og</span><strong>OpenGuard Kids</strong><h2>Thời gian dùng máy của con</h2><p>Phụ huynh đặt quy tắc. Con xem giờ còn lại và gửi yêu cầu khi cần.</p></div>
+    <section class="panel login-panel"><h2>Đăng nhập</h2>
+      ${demo ? '<p class="panel-subtitle">Bản xem thử dùng hồ sơ và dữ liệu mô phỏng.</p>' : `<div class="tabs login-tabs" role="group" aria-label="Chọn lối vào"><button type="button" data-action="login-parent" aria-pressed="${!child}" class="${!child ? 'active' : ''}">Phụ huynh</button><button type="button" data-action="login-child" aria-pressed="${child}" class="${child ? 'active' : ''}">Góc của con</button></div>`}
+      <form id="login-form">${!demo && child ? code : credentials}<p id="login-error" class="login-error" role="alert" hidden></p><button class="button primary" type="submit">${!demo && child ? 'Vào Góc của con' : 'Đăng nhập'}</button></form>
+      ${demo ? '<div class="demo-accounts"><span>Dùng tài khoản mẫu</span><button type="button" class="button secondary small" data-action="fill-parent">Phụ huynh</button><button type="button" class="button secondary small" data-action="fill-child">Con</button></div>' : ''}
+    </section>
+  </div>`;
 }
 
 function render() {
-  if (state.principal?.role === 'child-view' && !['child', 'reports', 'audit', 'privacy'].includes(state.page)) {
+  const childRole = state.principal?.role === 'child-view';
+  if (childRole && !['child', 'reports', 'audit', 'privacy', 'login'].includes(state.page)) {
     state.page = 'child';
     history.replaceState({}, '', '/child');
+  }
+  if (state.principal?.role === 'parent' && state.page === 'child') {
+    state.page = 'overview';
+    history.replaceState({}, '', '/parent');
   }
   chartDisposers.forEach(dispose => dispose());
   chartDisposers = [];
@@ -284,18 +409,18 @@ function render() {
   $('#page-description').textContent = description;
   $('#breadcrumb-current').textContent = title;
   document.title = `${title} · OpenGuard Kids`;
-  document.body.classList.toggle('child-mode', state.page === 'child');
+  document.body.classList.toggle('login-page', state.page === 'login');
+  document.body.classList.toggle('child-mode', childRole);
   $('#filters').hidden = ['login'].includes(state.page) || !state.child;
   $('#range-picker').hidden = !['overview', 'reports', 'child'].includes(state.page);
   $('#export-button').hidden = !['overview', 'reports', 'child'].includes(state.page);
+  $('#pdf-button').hidden = $('#export-button').hidden;
   document.querySelectorAll('#main-nav a').forEach(link => link.classList.toggle('active', link.dataset.page === state.page));
   $('#request-count').textContent = pending().length;
   $('#request-count').hidden = !pending().length;
-  if (state.principal?.role === 'child-view') {
-    document.querySelectorAll('#main-nav a').forEach(link => {
-      link.hidden = !['reports', 'audit'].includes(link.dataset.page);
-    });
-  }
+  document.querySelectorAll('#main-nav a').forEach(link => {
+    link.hidden = childRole ? !['child', 'reports', 'audit'].includes(link.dataset.page) : link.dataset.page === 'child';
+  });
   const pagesHTML = {
     overview: overviewHTML,
     reports: reportsHTML,
@@ -310,9 +435,14 @@ function render() {
   const needsReport = ['overview', 'reports', 'child'].includes(state.page);
   const content = needsReport && !state.report ? empty('Báo cáo chưa sẵn sàng', 'Máy chủ chưa trả dữ liệu hoạt động. Thử làm mới sau một chút.') : pagesHTML[state.page]();
   $('#view').innerHTML = (state.warnings.length ? notice(state.warnings.join(' ')) : '') + content;
+  if (state.page === 'devices' && !demo) {
+    $('#view .section-title')?.insertAdjacentHTML('afterend',
+      '<p><button type="button" class="button secondary" data-action="view-code">Tạo mã vào Góc của con</button></p>');
+  }
+  $('#child-select').disabled = childRole;
   $('#view').hidden = false;
   $('#loading').hidden = true;
-  document.querySelectorAll('[data-chart="usage"]').forEach(canvas => chartDisposers.push(drawUsage(canvas, state.report?.days || [], state.chartMode)));
+  document.querySelectorAll('[data-chart="usage"]').forEach(canvas => chartDisposers.push(drawUsage(canvas, usagePoints(), state.chartMode)));
   revealSections($('#view'));
 }
 
@@ -336,13 +466,16 @@ async function load() {
     ['requests', childURL('/requests')],
     ['audit', childURL('/audit')]
   ];
-  if (state.principal?.role !== 'child-view') operations.push(['devices', childURL('/devices')]);
+  if (demo || state.principal?.role !== 'child-view') operations.push(['devices', childURL('/devices')]);
+  if (demo) operations.push(['context', '/preview/context']);
   const results = await Promise.allSettled(operations.map(([, url]) => api.request(url)));
   if (current !== generation) return;
   state.warnings = [];
   for (let index = 0; index < results.length; index++) {
     const [key] = operations[index], result = results[index];
-    if (result.status === 'fulfilled') {
+    if (key === 'context') {
+      if (result.status === 'fulfilled') state.bonuses = result.value.bonuses;
+    } else if (result.status === 'fulfilled') {
       state[key] = ['requests', 'audit', 'devices'].includes(key) ? result.value.items : result.value;
       if (key === 'audit') state.auditCursor = result.value.next_cursor;
     } else {
@@ -475,10 +608,9 @@ function ask(kind) {
         domain: more ? null : String(form.get('domain')).trim().toLowerCase()
       };
       if (!body.reason) throw new ApiError(422, 'Con hãy nhập lý do trước khi gửi nhé.');
-      const target = demo ? `/devices/${device}/requests` : childURL('/requests');
-      await api.request(target, {
+      await api.request(childURL('/requests'), {
         method: 'POST',
-        body: demo ? body : {
+        body: {
           ...body,
           device_id: device
         }
@@ -493,6 +625,13 @@ document.addEventListener('click', async event => {
   if (link && link.origin === location.origin && pages[link.pathname] && !event.ctrlKey && !event.metaKey) {
     event.preventDefault();
     await navigate(link.href);
+    return;
+  }
+  const intervalButton = event.target.closest('[data-chart-interval]');
+  if (intervalButton) {
+    state.chartInterval = intervalButton.dataset.chartInterval;
+    render();
+    $("[data-chart-interval][aria-pressed='true']")?.focus();
     return;
   }
   const chartButton = event.target.closest('[data-chart-mode]');
@@ -556,7 +695,27 @@ document.addEventListener('click', async event => {
       render();
       return;
     }
-    if (action === 'print') return window.print();
+    if (action === 'print') return $('#pdf-button').click();
+    if (action === 'login-parent' || action === 'login-child') {
+      state.loginKind = action === 'login-child' ? 'child' : 'parent';
+      render();
+      document.querySelector('[aria-pressed="true"]')?.focus();
+      return;
+    }
+    if (action === 'fill-parent' || action === 'fill-child') {
+      const login = $('#login-form');
+      const child = action === 'fill-child';
+      login.elements.username.value = child ? 'con' : 'phuhuynh';
+      login.elements.password.value = child ? 'OpenGuardChild' : 'OpenGuardParent';
+      $('#login-error').hidden = true;
+      login.querySelector('[type="submit"]').focus();
+      return;
+    }
+    if (action === 'view-code') {
+      const result = await api.request(childURL('/view-codes'), {method: 'POST'});
+      dialog('Mã vào Góc của con', `<p class="dialog-copy">Con nhập mã này ở trang đăng nhập. Mã dùng một lần.</p><div class="code-display">${e(result.code)}</div><p class="panel-subtitle">Hết hạn ${e(new Date(result.expires_at).toLocaleTimeString('vi-VN'))}</p>`, null);
+      return;
+    }
     if (action === 'ask-time' || action === 'wrong-block') return ask(action === 'ask-time' ? 'more_time' : 'wrong_block');
     if (action === 'more-audit') {
       const result = await api.request(childURL(`/audit?cursor=${encodeURIComponent(state.auditCursor)}`));
@@ -572,13 +731,15 @@ document.addEventListener('click', async event => {
       dialog('Mã ghép thiết bị', `<p class="dialog-copy">Nhập mã trên agent ở máy tính của con.${demo?' Mã này chỉ thuộc bản mô phỏng.':''}</p><div class="code-display">${e(result.code)}</div><p class="panel-subtitle">Hết hạn ${e(new Date(result.expires_at).toLocaleTimeString('vi-VN'))}</p>`, null);
       return;
     }
-    if (action === 'lock' || action === 'add-time') {
-      dialog(action === 'lock' ? 'Gửi lệnh khóa máy?' : 'Thêm 15 phút?', `<p class="dialog-copy">${demo?'Thao tác được ghi nhận trong bản mô phỏng, máy thật không bị tác động.':'Lệnh được chuyển tới agent. Chỉ ACK từ agent mới xác nhận đã thực hiện.'}</p>`, async () => {
+    if (Object.hasOwn(deviceCommands, action)) {
+      const command = deviceCommands[action];
+      const status = demo ? 'Lệnh được lưu để xem thử.' : 'Lệnh sẽ chờ agent xác nhận.';
+      dialog(command.title, `<p class="dialog-copy">${e([command.detail, status].filter(Boolean).join(' '))}</p>`, async () => {
         await api.request(`/devices/${button.dataset.device}/commands`, {
           method: 'POST',
           body: {
-            kind: action === 'lock' ? 'lock' : 'add_time',
-            additional_sec: action === 'lock' ? null : 900
+            kind: command.kind,
+            additional_sec: command.additional_sec ?? null
           }
         });
         toast(mutationMessage('Đã tạo lệnh, đang chờ agent xác nhận'));
@@ -673,18 +834,23 @@ document.addEventListener('submit', async event => {
       };
       await load();
     } else {
-      const session = await api.request('/auth/login', {
+      const childCode = !demo && state.loginKind === 'child';
+      const session = await api.request(childCode ? '/auth/child-session' : '/auth/login', {
         method: 'POST',
-        body: {
+        body: childCode ? {code: String(form.get('code')).toUpperCase()} : {
           username: form.get('username'),
           password: form.get('password')
         }
       });
       api.csrf = session.csrf_token;
-      location.assign('/');
+      location.replace(session.principal.role === 'child-view' ? '/child' : '/parent');
     }
   } catch (error) {
-    fail(error);
+    if (event.target.id === 'login-form') {
+      const notice = $('#login-error');
+      notice.textContent = error.status === 401 ? 'Thông tin đăng nhập chưa đúng. Kiểm tra rồi thử lại.' : error.message;
+      notice.hidden = false;
+    } else fail(error);
   } finally {
     button.disabled = false;
   }
@@ -730,7 +896,32 @@ $('#menu-toggle').onclick = () => {
   $('#menu-toggle').setAttribute('aria-expanded', String(open));
 };
 $('#scrim').onclick = closeMenu;
-$('#logout').hidden = demo;
+$('#pdf-button').onclick = async event => {
+  const button = event.currentTarget;
+  if (!state.report?.days.length) return toast('Chưa có dữ liệu để xuất.', true);
+  const start_day = state.report.days[0].day;
+  const end_day = state.report.days.at(-1).day;
+  button.disabled = true;
+  try {
+    const query = new URLSearchParams({start_day, end_day});
+    const response = await fetch('/api/v1' + childURL('/reports/pdf?' + query));
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(typeof body.detail === 'string' && response.status !== 401
+        ? body.detail : 'Chưa tải được PDF. Kiểm tra phiên đăng nhập rồi thử lại.');
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `openguard-${start_day}-${end_day}.pdf`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    fail(error);
+  } finally {
+    button.disabled = false;
+  }
+};
 $('#logout').onclick = async () => {
   try {
     await api.request('/auth/logout', {
@@ -765,7 +956,12 @@ async function start() {
     const session = await api.request('/auth/session');
     api.csrf = session.csrf_token;
     state.principal = session.principal;
-    $('#session-label').textContent = demo ? 'Phiên xem thử' : session.principal.role === 'child-view' ? 'Góc của con' : 'Đã đăng nhập';
+    const childRole = session.principal.role === 'child-view';
+    $('#account-role').textContent = childRole ? 'Góc của con' : 'Phụ huynh';
+    $('#session-label').textContent = demo ? 'Phiên xem thử' : 'Đã đăng nhập';
+    $('.brand').href = childRole ? '/child' : '/parent';
+    document.querySelectorAll('.sidebar-person .avatar, .topbar .avatar')
+      .forEach(avatar => { avatar.textContent = childRole ? 'C' : 'PH'; });
     if (demo) {
       const context = await api.request('/preview/context');
       state.today = context.today;
@@ -782,7 +978,10 @@ async function start() {
       state.child = state.principal.child_ids.includes(chosen) ? chosen : state.principal.child_ids[0];
       const child = await api.request(`/children/${state.child}`);
       state.children = [child];
-      state.page = 'child';
+      if (!['child', 'reports', 'audit', 'privacy'].includes(state.page)) {
+        state.page = 'child';
+        history.replaceState({}, '', '/child');
+      }
     } else state.children = (await api.request('/children')).items;
     state.child ||= state.children.some(child => child.child_id === chosen) ? chosen : state.children[0]?.child_id;
     $('#child-select').innerHTML = state.children.map(child => `<option value="${e(child.child_id)}">${e(child.display_name)}</option>`).join('');
@@ -810,8 +1009,7 @@ async function start() {
       return;
     }
     if (error.status === 401) {
-      state.page = 'login';
-      render();
+      location.replace('/login');
       return;
     }
     $('#connection-error').hidden = false;

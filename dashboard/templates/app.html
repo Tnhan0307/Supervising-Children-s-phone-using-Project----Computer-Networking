@@ -14,14 +14,14 @@
   <script src="/assets/app.js" type="module">
   </script>
  </head>
- <body data-mode="{{ mode }}">
+ <body data-mode="{{ mode }}"{% if request.url.path == '/login' %} class="login-page"{% endif %}>
   <a class="skip-link" href="#content">
    Đến nội dung chính
   </a>
   <div class="mobile-scrim" id="scrim">
   </div>
   <aside aria-label="Điều hướng chính" class="sidebar" id="sidebar">
-   <a aria-label="OpenGuard Kids trang chủ" class="brand" href="/">
+   <a aria-label="OpenGuard Kids trang chủ" class="brand" href="/parent">
     <span class="brand-mark">
      o
      <span>
@@ -39,9 +39,12 @@
     Gia đình của bạn
    </div>
    <nav id="main-nav">
-    <a data-page="overview" href="/" aria-label="Tổng quan" title="Tổng quan">
+    <a data-page="overview" href="/parent" aria-label="Tổng quan" title="Tổng quan">
      <span class="nav-icon" data-icon="overview"></span>
      <span class="nav-text">Tổng quan</span>
+    </a>
+    <a data-page="child" href="/child" aria-label="Hôm nay của con" title="Hôm nay của con" hidden>
+     <span class="nav-icon" data-icon="person"></span><span class="nav-text">Hôm nay của con</span>
     </a>
     <a data-page="reports" href="/reports" aria-label="Báo cáo hoạt động" title="Báo cáo hoạt động">
      <span class="nav-icon" data-icon="reports"></span>
@@ -67,16 +70,6 @@
     </a>
    </nav>
    <div class="sidebar-bottom">
-    <a class="child-shortcut" href="/child" aria-label="Góc của con" title="Góc của con">
-     <span data-icon="person"></span>
-     <span class="shortcut-copy">
-      Góc của con
-      <small>
-       Cùng xem, cùng hiểu
-      </small>
-     </span>
-     <span data-icon="arrow"></span>
-    </a>
     <a class="privacy-link" href="/privacy" aria-label="Quyền riêng tư và minh bạch" title="Quyền riêng tư và minh bạch"><span data-icon="shield"></span><span class="privacy-copy">
      Quyền riêng tư &amp; minh bạch
      </span></a>
@@ -85,7 +78,7 @@
       PH
      </span>
      <span class="person-copy">
-      Phụ huynh
+      <span id="account-role">Phụ huynh</span>
       <small id="session-label">
        Đang kết nối
       </small>
@@ -145,11 +138,14 @@
         Làm mới
        </span>
       </button>
-      <button class="button primary" id="export-button">
+      <button class="button secondary" id="export-button">
        <span data-icon="download"></span>
        <span>
-        Xuất báo cáo
+        Tải CSV
        </span>
+      </button>
+      <button class="button primary" id="pdf-button" hidden>
+       <span data-icon="download"></span><span>Tải PDF</span>
       </button>
      </div>
     </div>

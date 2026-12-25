@@ -32,6 +32,7 @@ def create_dashboard_router(mode="live"):
 
     for path in [
         "/",
+        "/parent",
         "/reports",
         "/policies",
         "/requests",

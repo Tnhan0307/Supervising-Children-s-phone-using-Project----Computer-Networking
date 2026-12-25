@@ -30,3 +30,17 @@ async def get_children_child_id_reports(
 ):
     from server.reporting import aggregate_report
     return aggregate_report(session, principal, child_id, query.start_day.isoformat(), query.end_day.isoformat())
+
+
+@router.get('/children/{child_id}/reports/pdf', include_in_schema=False)
+def download_child_report_pdf(
+    child_id: UUID,
+    query: Annotated[m.ReportRange, Query()],
+    principal: m.Principal = Depends(require_reader),
+    session: ScopedSession = Depends(get_scoped_session),
+):
+    from server.report_pdf import report_pdf_response
+    from server.reporting import aggregate_report
+
+    report = aggregate_report(session, principal, child_id, query.start_day.isoformat(), query.end_day.isoformat())
+    return report_pdf_response(report, "Báo cáo hồ sơ")
