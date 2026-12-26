@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.config import PipePeerIdentity, ProcessSnapshot
+from agent.config import AgentConfig, PipePeerIdentity, ProcessSnapshot
 from agent.crypto import LocalSecretBox
 from agent.windows import (
+    LocalDnsProxyController,
     WindowsAclManager,
     WindowsDPAPIProtector,
     WindowsDnsConfigManager,
@@ -497,3 +498,102 @@ def test_pipe_listener_defaults_max_instances_4_and_cleans_executor():
 
     asyncio.run(queued_scenario())
     assert "queued" in closed
+
+
+def test_local_dns_proxy_controller_udp_tcp_passthrough_and_safe_resolver(monkeypatch):
+    import socket
+    import struct
+
+    import dns.message
+    import dns.rcode
+    import dns.rdataclass
+    import dns.rdatatype
+    import dns.resolver
+    import dns.rrset
+
+    from agent.dns import FilteringDNS
+    from shared.models import Policy
+    from tests.fixtures.examples import EXAMPLES
+
+    policy = Policy.model_validate({**EXAMPLES["Policy"], "safesearch": False})
+    events: list[tuple] = []
+    forwarded: list[tuple[str, bool]] = []
+
+    def fake_resolver(qname: str, qtype: str):
+        return (["192.0.2.10"], 120) if qtype == "A" else ([], 30)
+
+    def fake_forward(raw_query: bytes, *, tcp: bool = False) -> bytes:
+        msg = dns.message.from_wire(raw_query)
+        q = msg.question[0]
+        forwarded.append((str(q.name).rstrip(".").lower(), tcp))
+        resp = dns.message.make_response(msg)
+        resp.set_rcode(dns.rcode.NOERROR)
+        if q.rdtype == dns.rdatatype.TXT:
+            resp.answer.append(dns.rrset.from_text(q.name, 60, "IN", "TXT", '"ok"'))
+        else:
+            resp.answer.append(dns.rrset.from_text(q.name, 60, "IN", "A", "198.51.100.5"))
+        return resp.to_wire()
+
+    core = FilteringDNS(exempt_domains={"panel.example.test"}, resolver=fake_resolver)
+    ctrl = LocalDnsProxyController(
+        core, bind_host="127.0.0.1", bind_port=0,
+        exempt_domains={"panel.example.test"},
+        raw_forwarder=fake_forward,
+        on_dns_event=lambda a, d, r, p: events.append((a, d, r, p.policy_id)),
+    )
+    ctrl.update_policy(policy)
+    ctrl.start()
+    try:
+        def _udp_ask(name: str, qtype: str):
+            q = dns.message.make_query(name, qtype).to_wire()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2.0)
+                s.sendto(q, ("127.0.0.1", ctrl.udp_port))
+                data, _ = s.recvfrom(4096)
+            return dns.message.from_wire(data)
+
+        def _tcp_ask(name: str, qtype: str):
+            q = dns.message.make_query(name, qtype).to_wire()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(2.0)
+                s.connect(("127.0.0.1", ctrl.tcp_port))
+                s.sendall(struct.pack("!H", len(q)) + q)
+                size = struct.unpack("!H", s.recv(2))[0]
+                buf = bytearray()
+                while len(buf) < size:
+                    buf.extend(s.recv(size - len(buf)))
+            return dns.message.from_wire(bytes(buf))
+
+        r_block = _udp_ask("www.example.com", "A")
+        assert r_block.rcode() == dns.rcode.NXDOMAIN
+        r_allow = _tcp_ask("allowed.test", "A")
+        assert r_allow.rcode() == dns.rcode.NOERROR
+        assert r_allow.answer[0][0].to_text() == "192.0.2.10"
+        r_txt = _udp_ask("allowed.test", "TXT")
+        assert r_txt.rcode() == dns.rcode.NOERROR
+        r_exempt = _tcp_ask("panel.example.test", "A")
+        assert r_exempt.answer[0][0].to_text() == "198.51.100.5"
+    finally:
+        ctrl.stop()
+        ctrl.stop()
+
+    assert events[0][:2] == ("block", "example.com")
+    assert events[1][:2] == ("allow", "allowed.test")
+    assert ("allowed.test", False) in forwarded
+    assert ("panel.example.test", True) in forwarded
+
+    class _FakeResolver:
+        def __init__(self, configure=False):
+            self.nameservers = []
+
+        def resolve(self, qname, qtype, search=False, lifetime=2.0):
+            if qname == "missing.test":
+                raise dns.resolver.NXDOMAIN()
+            raise dns.resolver.NoAnswer()
+
+    monkeypatch.setattr(dns.resolver, "Resolver", _FakeResolver)
+    cfg = AgentConfig(public_origin="https://panel.example.test:8443", upstream_dns=("1.1.1.1",))
+    from_cfg = LocalDnsProxyController.from_config(cfg)
+    assert "panel.example.test" in from_cfg.exempt_domains
+    assert from_cfg.dns_core.resolver("missing.test", "A") == ([], 30)
+    assert from_cfg.dns_core.resolver("ipv4only.test", "AAAA") == ([], 30)

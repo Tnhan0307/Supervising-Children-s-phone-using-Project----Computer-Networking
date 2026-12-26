@@ -75,6 +75,9 @@ class AgentOrchestrator:
         runtime._on_policy_updated = self._on_runtime_policy_updated
         runtime._on_stop_enforcement = self._on_runtime_stop_enforcement
 
+        if dns_proxy is not None and callable(getattr(dns_proxy, "set_event_callback", None)):
+            dns_proxy.set_event_callback(self._on_dns_event)
+
         if ipc_server is not None:
             self.bind_ipc_server(ipc_server)
 
@@ -398,6 +401,26 @@ class AgentOrchestrator:
         await self._send_command_ack(ack)
         return ack
 
+    def _record_dns_event_safe(self, action: str, report_domain: str | None,
+                               reason: str | None, policy: Policy | None) -> None:
+        try:
+            self.runtime.record_dns_event(action, report_domain, reason=reason, policy=policy)
+        except Exception:
+            pass
+
+    def _on_dns_event(self, action: str, report_domain: str | None,
+                      reason: str | None, policy: Policy | None) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(
+                    self._record_dns_event_safe, action, report_domain, reason, policy,
+                )
+            except RuntimeError:
+                pass
+            return
+        self._record_dns_event_safe(action, report_domain, reason, policy)
+
     def _reconcile_dns_sync(self) -> None:
         with self._dns_op_lock:
             if not self._dns_active or self._stopped or self._revoked or self.dns_adapter is None:
@@ -491,7 +514,7 @@ class AgentOrchestrator:
                 await self._handle_revoked_async()
                 raise
             except TransportError as exc:
-                if exc.status_code == 409 and exc.error_code in {"STALE_GENERATION", None}:
+                if exc.status_code == 409 and exc.error_code in {"STALE_GENERATION", "CONFLICT_OR_STALE_GENERATION", None}:
                     need_heartbeat_sync = True
                 else:
                     raise

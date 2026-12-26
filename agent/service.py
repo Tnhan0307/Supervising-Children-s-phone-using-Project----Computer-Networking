@@ -22,6 +22,7 @@ from agent.orchestrator import AgentOrchestrator, DnsProxyController
 from agent.runtime import AgentRuntime, SystemMonotonicClock
 from agent.transport import CommandWebSocketClient, DeviceRevokedError, HttpDeviceTransport
 from agent.windows import (
+    LocalDnsProxyController,
     WindowsAclManager,
     WindowsDPAPIProtector,
     WindowsDnsConfigManager,
@@ -49,10 +50,12 @@ def _load_default_dns_proxy(config: AgentConfig) -> DnsProxyController | None:
         import agent.dns as dns_mod
 
         factory = getattr(dns_mod, "create_dns_proxy_controller", None)
-        if not callable(factory):
-            return None
-        return factory(config)
-    except (ImportError, NotImplementedError):
+        if callable(factory):
+            return factory(config)
+        if getattr(dns_mod, "FilteringDNS", None) is not None:
+            return LocalDnsProxyController.from_config(config)
+        return None
+    except (ImportError, NotImplementedError, AttributeError):
         return None
 
 def _append_local_audit_log(data_dir: Path, action: str, detail: str = "") -> Path:
