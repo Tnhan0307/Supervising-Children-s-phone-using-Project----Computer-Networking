@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import ipaddress
 import json
 import math
@@ -689,7 +690,10 @@ class WindowsDnsConfigManager(DnsAdapterManager):
                 pass
 
     def flush_dns_cache(self) -> None:
-        self._run_cmd(["ipconfig", "/flushdns"])
+        try:
+            self._run_cmd(["ipconfig", "/flushdns"])
+        except Exception:
+            pass
 
     def rollback_dns_config(self) -> None:
         errors: list[Exception] = []
@@ -1317,8 +1321,7 @@ class LocalDnsProxyController(DnsProxyController):
             if supported:
                 result = self.dns_core.resolve(dns_query, policy)
             else:
-                from copy import copy
-                core = copy(self.dns_core)
+                core = copy.copy(self.dns_core)
                 core.resolver = lambda name, qtype: ([], 30)
                 result = core.resolve(dns_query, policy)
                 if result.action != 'block':

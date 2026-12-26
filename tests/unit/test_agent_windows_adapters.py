@@ -599,3 +599,8 @@ def test_local_dns_proxy_controller_udp_tcp_passthrough_and_safe_resolver(monkey
     assert "panel.example.test" in from_cfg.exempt_domains
     assert from_cfg.dns_core.resolver("missing.test", "A") == ([], 30)
     assert from_cfg.dns_core.resolver("ipv4only.test", "AAAA") == ([], 30)
+
+    def _boom_flush(_args):
+        raise RuntimeError("dnscache down")
+
+    WindowsDnsConfigManager(Path("unused.json"), command_runner=_boom_flush).flush_dns_cache()

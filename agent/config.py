@@ -224,7 +224,7 @@ class AgentConfig:
                     raise ValueError
                 env = {**env, **saved}
             except (OSError, ValueError) as error:
-                raise ConfigError('Khong doc duoc connection.json cua Agent') from error
+                raise ConfigError('Không đọc được connection.json của Agent') from error
 
         def val(key: str) -> str | None:
             raw = env.get(key)

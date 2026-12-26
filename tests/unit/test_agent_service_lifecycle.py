@@ -614,3 +614,8 @@ def test_cli_rollback_dns_disables_guard_before_dns_rollback(tmp_path, monkeypat
     with pytest.raises(TransportError) as role_exc:
         orig_auth_uninstall(cfg, username="child@lab.local", password="StrongPass123!", transport=tr_role, is_admin_fn=lambda: True)
     assert role_exc.value.status_code == 403 and logged_out == ["/api/v1/auth/logout"]
+
+    monkeypatch.delenv("OGK_HEARTBEAT_INTERVAL_SEC", raising=False)
+    assert service_mod._env_positive_float("OGK_HEARTBEAT_INTERVAL_SEC", 60.0) == 60.0
+    monkeypatch.setenv("OGK_HEARTBEAT_INTERVAL_SEC", "5")
+    assert service_mod._env_positive_float("OGK_HEARTBEAT_INTERVAL_SEC", 60.0) == 5.0

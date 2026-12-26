@@ -45,6 +45,15 @@ ENROLL_HANDOFF_ENTROPY = b"OpenGuardKids-Enroll-Handoff-v1"
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{name} phải là số dương hữu hạn")
+    return val
+
 def _load_default_dns_proxy(config: AgentConfig) -> DnsProxyController | None:
     try:
         import agent.dns as dns_mod
@@ -250,7 +259,7 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
     orchestrator = AgentOrchestrator(
         runtime, transport, ws_client=ws_client, dns_proxy=active_dns_proxy,
         dns_adapter=dns_adapter, ipc_server=ipc_server, dns_bind_host=config.dns_bind_host,
-        heartbeat_interval_sec=5.0,
+        heartbeat_interval_sec=_env_positive_float("OGK_HEARTBEAT_INTERVAL_SEC", 60.0),
     )
 
     pipe_listener = None
