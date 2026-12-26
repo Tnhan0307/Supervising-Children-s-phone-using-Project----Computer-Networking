@@ -8,7 +8,8 @@ import {
   duration as fmt,
   dateRange,
   reportCSV,
-  initialPolicy
+  initialPolicy,
+  startCodeCountdown
 } from './core.js';
 import {
   drawUsage,
@@ -530,7 +531,9 @@ function syncPolicyInputs() {
   state.draft.safesearch = $('#policy-form [name="safesearch"]').checked;
 }
 
+let stopCodeCountdown = () => {};
 function dialog(title, body, onSubmit, label = 'Xác nhận') {
+  stopCodeCountdown();
   $('#dialog-title').textContent = title;
   $('#dialog-body').innerHTML = body;
   $('#dialog-submit').textContent = label;
@@ -550,6 +553,21 @@ function dialog(title, body, onSubmit, label = 'Xác nhận') {
     }
   };
   $('#dialog').showModal();
+}
+
+function codeDialog(title, result, instructions) {
+  dialog(title, `<p class="dialog-copy">${e(instructions)}</p>
+    <div class="code-display" id="pairing-code">${e(result.code)}</div>
+    <p class="dialog-copy">Còn lại <strong id="code-countdown" role="timer" aria-label="Thời gian còn lại của mã" style="font-size:24px;font-variant-numeric:tabular-nums"></strong></p>
+    <p class="panel-subtitle">Hết hạn lúc ${e(new Date(result.expires_at).toLocaleTimeString('vi-VN'))}</p>
+    <p class="panel-subtitle" id="code-status" role="status">Mã dùng một lần. Hết hạn mã không ngắt thiết bị đã ghép hoặc phiên đã đăng nhập.</p>`, null);
+  const code = $('#pairing-code'), countdown = $('#code-countdown'), status = $('#code-status');
+  stopCodeCountdown = startCodeCountdown(result.expires_at,
+    text => { countdown.textContent = text; },
+    () => {
+      code.textContent = 'Mã đã hết hạn';
+      status.textContent = 'Đóng hộp thoại và tạo mã mới nếu chưa sử dụng.';
+    });
 }
 async function decide(id, approved) {
   const row = state.requests.find(row => row.request_id === id);
@@ -728,7 +746,7 @@ document.addEventListener('click', async event => {
     }
     if (action === 'view-code') {
       const result = await api.request(childURL('/view-codes'), {method: 'POST'});
-      dialog('Mã vào Góc của con', `<p class="dialog-copy">Con nhập mã này ở trang đăng nhập. Mã dùng một lần.</p><div class="code-display">${e(result.code)}</div><p class="panel-subtitle">Hết hạn ${e(new Date(result.expires_at).toLocaleTimeString('vi-VN'))}</p>`, null);
+      codeDialog('Mã vào Góc của con', result, 'Con nhập mã này ở trang đăng nhập.');
       return;
     }
     if (action === 'ask-time' || action === 'wrong-block') return ask(action === 'ask-time' ? 'more_time' : 'wrong_block');
@@ -743,7 +761,7 @@ document.addEventListener('click', async event => {
       const result = await api.request(childURL('/enrollment-codes'), {
         method: 'POST'
       });
-      dialog('Mã ghép thiết bị', `<p class="dialog-copy">Nhập mã trên agent ở máy tính của con.${demo?' Mã này chỉ thuộc bản mô phỏng.':''}</p><div class="code-display">${e(result.code)}</div><p class="panel-subtitle">Hết hạn ${e(new Date(result.expires_at).toLocaleTimeString('vi-VN'))}</p>`, null);
+      codeDialog('Mã ghép thiết bị', result, `Nhập mã trên Agent ở máy tính của con.${demo?' Mã này chỉ thuộc bản mô phỏng.':''}`);
       return;
     }
     if (Object.hasOwn(deviceCommands, action)) {
@@ -905,6 +923,7 @@ $('#export-button').onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 $('#dialog-close').onclick = $('#dialog-cancel').onclick = () => $('#dialog').close();
+$('#dialog').addEventListener('close', () => stopCodeCountdown());
 $('#menu-toggle').onclick = () => {
   const open = $('#sidebar').classList.toggle('open');
   $('#scrim').classList.toggle('visible', open);

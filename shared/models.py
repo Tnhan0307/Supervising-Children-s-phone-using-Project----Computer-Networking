@@ -126,10 +126,12 @@ class DeviceCredentials(Envelope):
     refresh_token: SecretStr
     expires_in_sec: Literal[900] = 900
     purge_generation: int = Field(strict=True, ge=0)
-    @field_serializer("access_token", "refresh_token", when_used="json")
-    def serialize_issued_token(self, value: SecretStr) -> str:
+    hmac_key: SecretStr | None = Field(default=None, repr=False)
+    policy_key_version: str | None = Field(default=None, min_length=1, max_length=40)
+    @field_serializer("access_token", "refresh_token", "hmac_key", when_used="json")
+    def serialize_issued_token(self, value: SecretStr | None) -> str | None:
         # Chỉ response cấp token qua TLS được dùng model này. Không log model_dump JSON.
-        return value.get_secret_value()
+        return value.get_secret_value() if value is not None else None
 
 
 class ChildSessionInput(Envelope):

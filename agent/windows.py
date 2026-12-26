@@ -688,6 +688,9 @@ class WindowsDnsConfigManager(DnsAdapterManager):
             except Exception:
                 pass
 
+    def flush_dns_cache(self) -> None:
+        self._run_cmd(["ipconfig", "/flushdns"])
+
     def rollback_dns_config(self) -> None:
         errors: list[Exception] = []
         with self._lock:
@@ -1300,18 +1303,26 @@ class LocalDnsProxyController(DnsProxyController):
 
         if (
             policy is None
-            or qtype_name not in {"A", "AAAA", "CNAME"}
             or "." not in raw_qname
             or raw_qname in self.exempt_domains
         ):
             return self._forward_raw_wire(raw_query, tcp=tcp)
         try:
-            dns_query = DNSQuery(qname=raw_qname, qtype=qtype_name)
+            supported = qtype_name in {"A", "AAAA", "CNAME"}
+            dns_query = DNSQuery(qname=raw_qname, qtype=qtype_name if supported else 'A')
         except (ValidationError, ValueError):
             return self._forward_raw_wire(raw_query, tcp=tcp)
 
         try:
-            result = self.dns_core.resolve(dns_query, policy)
+            if supported:
+                result = self.dns_core.resolve(dns_query, policy)
+            else:
+                from copy import copy
+                core = copy(self.dns_core)
+                core.resolver = lambda name, qtype: ([], 30)
+                result = core.resolve(dns_query, policy)
+                if result.action != 'block':
+                    return self._forward_raw_wire(raw_query, tcp=tcp)
         except Exception:
             resp = dns.message.make_response(query_msg)
             resp.set_rcode(dns.rcode.SERVFAIL)

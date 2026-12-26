@@ -1,8 +1,24 @@
 import importlib
+import json
 from pathlib import Path
 import sys
 
 import pytest
+
+
+def test_service_reads_saved_connection_without_reboot(tmp_path, monkeypatch):
+    monkeypatch.setenv('OGK_AGENT_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('OGK_PUBLIC_ORIGIN', 'https://old.invalid:8443')
+    saved = {'OGK_PUBLIC_ORIGIN': 'https://127.0.0.1:8443', 'OGK_SERVER_CERT_SHA256': 'ab' * 32,
+             'OGK_POLICY_KEY_VERSION': 'v1'}
+    path = tmp_path / 'connection.json'
+    path.write_text(json.dumps(saved), encoding='utf-8')
+    config = AgentConfig.from_env(require_pin=True)
+    assert config.public_origin == saved['OGK_PUBLIC_ORIGIN']
+    assert config.policy_key_version == 'v1'
+    path.write_text('{"OGK_SERVER_CERT_SHA256": 123}', encoding='utf-8')
+    with pytest.raises(ConfigError):
+        AgentConfig.from_env()
 
 from agent.config import (
     DEFAULT_OFFLINE_EXPIRY_DAYS,

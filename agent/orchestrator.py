@@ -131,6 +131,9 @@ class AgentOrchestrator:
                 self._dns_active = True
             elif self.dns_proxy is not None:
                 self.dns_proxy.update_policy(policy)
+                flush = getattr(self.dns_adapter, 'flush_dns_cache', None)
+                if flush is not None:
+                    flush()
 
     def _deactivate_dns_sync(self) -> None:
         with self._dns_op_lock:

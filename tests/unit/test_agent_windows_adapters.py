@@ -571,6 +571,8 @@ def test_local_dns_proxy_controller_udp_tcp_passthrough_and_safe_resolver(monkey
         assert r_allow.answer[0][0].to_text() == "192.0.2.10"
         r_txt = _udp_ask("allowed.test", "TXT")
         assert r_txt.rcode() == dns.rcode.NOERROR
+        r_https = _udp_ask("www.example.com", "HTTPS")
+        assert r_https.rcode() == dns.rcode.NXDOMAIN
         r_exempt = _tcp_ask("panel.example.test", "A")
         assert r_exempt.answer[0][0].to_text() == "198.51.100.5"
     finally:

@@ -15,6 +15,30 @@ export function duration(seconds) {
   return hours ? `${hours}h ${String(minutes % 60).padStart(2, '0')}p` : `${minutes} phút`;
 }
 
+export function startCodeCountdown(expiresAt, onTick, onExpire, {
+  now = Date.now, schedule = setInterval, cancel = clearInterval
+} = {}) {
+  const deadline = Date.parse(expiresAt);
+  let timer;
+  const stop = () => {
+    if (timer !== undefined) cancel(timer);
+    timer = undefined;
+  };
+  const update = () => {
+    // Recompute from the deadline so background tabs do not slow the countdown.
+    const seconds = Number.isFinite(deadline)
+      ? Math.max(0, Math.ceil((deadline - now()) / 1000)) : 0;
+    onTick(`${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`);
+    if (!seconds) {
+      stop();
+      onExpire();
+    }
+    return seconds;
+  };
+  if (update()) timer = schedule(update, 1000);
+  return stop;
+}
+
 export function dateRange(today, count) {
   const end = new Date(`${today}T12:00:00Z`);
   const start = new Date(end);

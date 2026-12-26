@@ -87,7 +87,7 @@ def load_device_secrets(store: LocalStateStore, protector: SecretProtector,
     primary_box = LocalSecretBox(protector)
     fallback_box = LocalSecretBox(fallback_protector) if fallback_protector is not None else None
     result: dict[str, str | None] = {}
-    for key in ("access_token", "refresh_token", "hmac_key", "child_id"):
+    for key in ("access_token", "refresh_token", "hmac_key", "child_id", "policy_key_version"):
         try:
             result[key] = store.load_encrypted_secret(key, primary_box)
         except Exception:
@@ -212,7 +212,7 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
 
     keyring = PolicyKeyRing.from_config(config)
     if secrets["hmac_key"]:
-        keyring.set_key(config.policy_key_version, secrets["hmac_key"])
+        keyring.set_key(secrets['policy_key_version'] or config.policy_key_version, secrets["hmac_key"])
     verifier = PolicyVerifier(keyring)
 
     child_id = UUID(secrets["child_id"]) if secrets["child_id"] else None
@@ -250,6 +250,7 @@ def build_service_runner(config: AgentConfig, *, apply_os_dns: bool = True,
     orchestrator = AgentOrchestrator(
         runtime, transport, ws_client=ws_client, dns_proxy=active_dns_proxy,
         dns_adapter=dns_adapter, ipc_server=ipc_server, dns_bind_host=config.dns_bind_host,
+        heartbeat_interval_sec=5.0,
     )
 
     pipe_listener = None

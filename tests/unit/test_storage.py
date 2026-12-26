@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, StatementError
 
 from server import database as db
 from server.migrations import MIGRATIONS_DIRECTORY, MigrationError, run_migrations
+from server.migrations.migrations import LATEST_VERSION
 from shared.models import ActivityEvent, EventItem, Principal, Role
 
 
@@ -62,7 +63,7 @@ def test_new_database_and_idempotent_upgrade(tmp_path, cipher, memory):
     url = "sqlite:///:memory:" if memory else f"sqlite:///{(tmp_path / 'db.sqlite').as_posix()}"
     engine, _ = db.create_database(url, cipher=cipher)
     try:
-        assert run_migrations(engine) == run_migrations(engine) == 2
+        assert run_migrations(engine) == run_migrations(engine) == LATEST_VERSION
         assert len(inspect(engine).get_table_names()) == len(db.Base.metadata.tables)
         with engine.connect() as connection:
             assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
@@ -144,7 +145,7 @@ def test_two_startups_share_one_consistent_schema(tmp_path, cipher):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = [pool.submit(start) for _ in range(2)]
-        assert [result.result() for result in results] == [2, 2]
+        assert [result.result() for result in results] == [LATEST_VERSION, LATEST_VERSION]
 
 
 def test_scoped_reads_check_empty_children_and_admin_grants(storage, family):

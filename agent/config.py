@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -213,6 +214,17 @@ class AgentConfig:
     def from_env(cls, environ: Mapping[str, str] | None = None, *, require_pin: bool = False) -> "AgentConfig":
         """Nạp AgentConfig từ biến môi trường và kiểm tra an toàn."""
         env = os.environ if environ is None else environ
+        if environ is None:
+            path = Path(env.get('OGK_AGENT_DATA_DIR', str(DEFAULT_DATA_DIR))) / 'connection.json'
+            try:
+                saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+                allowed = {'OGK_PUBLIC_ORIGIN', 'OGK_SERVER_CERT_SHA256', 'OGK_POLICY_KEY_VERSION',
+                           'OGK_UPSTREAM_DNS', 'OGK_DNS_BIND_HOST', 'OGK_DNS_BIND_PORT'}
+                if not isinstance(saved, dict) or any(k not in allowed or not isinstance(v, str) for k, v in saved.items()):
+                    raise ValueError
+                env = {**env, **saved}
+            except (OSError, ValueError) as error:
+                raise ConfigError('Khong doc duoc connection.json cua Agent') from error
 
         def val(key: str) -> str | None:
             raw = env.get(key)

@@ -6095,6 +6095,30 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Purge Generation"
+          },
+          "hmac_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hmac Key"
+          },
+          "policy_key_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 40,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Key Version"
           }
         },
         "additionalProperties": false,

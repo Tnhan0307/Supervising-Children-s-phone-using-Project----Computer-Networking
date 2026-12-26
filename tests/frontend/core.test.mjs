@@ -1,12 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {ApiClient, escapeHTML, duration, dateRange, reportCSV, initialPolicy} from '../../dashboard/static/core.js';
+import {ApiClient, escapeHTML, duration, dateRange, reportCSV, initialPolicy, startCodeCountdown} from '../../dashboard/static/core.js';
 import {groupUsageByWeek} from '../../dashboard/static/charts.js';
 
 test('escape HTML, duration and inclusive date ranges',()=>{
   assert.equal(escapeHTML('<img onerror="x">'), '&lt;img onerror=&quot;x&quot;&gt;');
   assert.equal(duration(4440),'1h 14p');
   assert.deepEqual(dateRange('2026-12-10',7),{start_day:'2026-12-04',end_day:'2026-12-10'});
+});
+
+test('code countdown catches up after tab suspension and expires at the server deadline', () => {
+  let now = Date.parse('2026-12-26T00:00:00Z');
+  let tick, cancelled = 0, expired = 0, text;
+  const stop = startCodeCountdown('2026-12-26T00:10:00Z', value => { text = value; },
+    () => { expired++; }, {
+      now: () => now,
+      schedule: callback => { tick = callback; return 42; },
+      cancel: id => { assert.equal(id, 42); cancelled++; }
+    });
+  assert.equal(text, '10:00');
+  now += 530500;
+  tick();
+  assert.equal(text, '01:10');
+  now += 69500;
+  tick();
+  assert.equal(text, '00:00');
+  assert.equal(expired, 1);
+  assert.equal(cancelled, 1);
+  stop();
+  assert.equal(cancelled, 1);
+});
+
+test('closing a countdown cancels it; expired or invalid codes never start a timer', () => {
+  let cancelled = 0;
+  const stop = startCodeCountdown('2026-12-26T00:10:00Z', () => {}, () => {}, {
+    now: () => Date.parse('2026-12-26T00:00:00Z'),
+    schedule: () => 7, cancel: () => { cancelled++; }
+  });
+  stop(); stop();
+  assert.equal(cancelled, 1);
+  for (const expires of ['invalid', '2026-12-25T00:00:00Z']) {
+    let text, expired = 0;
+    startCodeCountdown(expires, value => { text = value; }, () => { expired++; }, {
+      now: () => Date.parse('2026-12-26T00:00:00Z'),
+      schedule: () => { assert.fail('Expired codes must not start an interval'); }
+    });
+    assert.equal(text, '00:00');
+    assert.equal(expired, 1);
+  }
 });
 test('CSV protects spreadsheet formula injection',()=>{
   const csv=reportCSV({child_id:'id',timezone:'UTC',days:[],top_apps:[{subject:'=HYPERLINK("bad")',duration_sec:60}],top_domains:[]});

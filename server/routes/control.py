@@ -340,11 +340,14 @@ def post_auth_device_refresh(
             previous_refresh_id=token_row.token_id,
             now=now,
         )
+        signing_key = ensure_device_key(session, device.device_id, now=now)
         creds = m.DeviceCredentials(
             device_id=device.device_id,
             child_id=child.child_id,
             access_token=new_access,
             refresh_token=new_refresh,
+            hmac_key=signing_key.key_material,
+            policy_key_version=signing_key.key_version,
             expires_in_sec=expires_in,
             purge_generation=child.purge_generation,
         )
@@ -716,7 +719,7 @@ def post_enroll(
         session.add(device)
         session.flush()
 
-        ensure_device_key(session, device.device_id, now=now)
+        signing_key = ensure_device_key(session, device.device_id, now=now)
         latest_revision = get_latest_policy_revision(session, child.child_id)
         if latest_revision is not None:
             sign_policy_for_device(session, revision=latest_revision, device_id=device.device_id, now=now)
@@ -732,6 +735,8 @@ def post_enroll(
             child_id=child.child_id,
             access_token=access_token,
             refresh_token=refresh_token,
+            hmac_key=signing_key.key_material,
+            policy_key_version=signing_key.key_version,
             expires_in_sec=expires_in,
             purge_generation=child.purge_generation,
         )

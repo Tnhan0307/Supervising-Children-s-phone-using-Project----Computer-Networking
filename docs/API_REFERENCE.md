@@ -253,7 +253,9 @@ Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 đ�
   "access_token": "fixture-access-only",
   "refresh_token": "fixture-refresh-only",
   "expires_in_sec": 900,
-  "purge_generation": 0
+  "purge_generation": 0,
+  "hmac_key": null,
+  "policy_key_version": null
 }
 ```
 
@@ -748,7 +750,9 @@ Response 200 minh họa. Logic N3 đã hiện thực, cần adapter/auth N1 đ�
   "access_token": "fixture-access-only",
   "refresh_token": "fixture-refresh-only",
   "expires_in_sec": 900,
-  "purge_generation": 0
+  "purge_generation": 0,
+  "hmac_key": null,
+  "policy_key_version": null
 }
 ```
 

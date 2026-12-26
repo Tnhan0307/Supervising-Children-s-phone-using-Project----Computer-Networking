@@ -4,6 +4,10 @@
 
 ## Chạy demo web trên Windows
 
+**Bản lưu tài khoản cố định trên máy đã cài Python global:** chạy `.\Chay-that.cmd`, mở **http://localhost:8766/login** rồi dùng tài khoản/mật khẩu in trong terminal. Web chỉ nghe trên loopback; Agent dùng endpoint HTTPS riêng tại `https://127.0.0.1:8443`. `Ctrl+C` dừng cả hai. Database và cấu hình nằm trong `work/live`, được giữ lại khi mở lại.
+
+Sau khi enroll máy Windows, mở **Bat-Agent.cmd → Run as administrator** để kiểm tra khóa policy, mở Tray và bật Service. Giữ Tray mở. **Tat-Agent.cmd → Run as administrator** dừng Service và khôi phục DNS. Cấu hình kết nối lưu trong `C:\ProgramData\OpenGuardKids\connection.json`; token/khóa được DPAPI bảo vệ. Khi thay đổi code server, cần dừng và mở lại `Chay-that.cmd` để nhận bản mới; không cần enroll lại máy đang ghép với cùng server.
+
 1. Cài Python 3.11 trở lên. Cần Internet ở lần đầu để tải thư viện.
 2. Clone hoặc giải nén repo, rồi mở [Chay-demo.cmd](Chay-demo.cmd) trong thư mục gốc. Cũng có thể chạy `.\Chay-demo.cmd` từ terminal tại thư mục này.
 3. Mở link terminal in ra. Chọn **Phụ huynh** và nhập tên đăng nhập, mật khẩu hiển thị ngay bên dưới link.

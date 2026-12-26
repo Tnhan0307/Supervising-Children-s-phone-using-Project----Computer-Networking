@@ -180,6 +180,9 @@ class HttpDeviceTransport:
             hmac_key = raw_data.get("hmac_key")
             if isinstance(hmac_key, str) and hmac_key.strip():
                 self.store.save_encrypted_secret("hmac_key", hmac_key.strip(), self.secret_box)
+                version = raw_data.get('policy_key_version')
+                if isinstance(version, str) and version.strip():
+                    self.store.save_encrypted_secret('policy_key_version', version.strip(), self.secret_box)
 
     def _get_refresh_lock(self) -> asyncio.Lock:
         running = asyncio.get_running_loop()

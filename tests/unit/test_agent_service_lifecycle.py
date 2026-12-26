@@ -378,7 +378,7 @@ def test_dpapi_handoff_entropy_forces_reseal_to_service_scope(tmp_path):
 
     seen_flags.clear()
     loaded = load_device_secrets(store, service_prot, fallback_protector=fallback_prot)
-    assert loaded == {"access_token": "tok-a", "refresh_token": "tok-r", "hmac_key": "ab" * 32, "child_id": str(ID)}
+    assert loaded == {"access_token": "tok-a", "refresh_token": "tok-r", "hmac_key": "ab" * 32, "child_id": str(ID), "policy_key_version": None}
     assert seen_flags == [0x01, 0x01, 0x01, 0x01]
     assert load_device_secrets(store, service_prot, fallback_protector=None) == loaded
 

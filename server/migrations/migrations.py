@@ -18,7 +18,8 @@ from server.database import Base, StorageError, create_database
 
 
 MIGRATIONS_DIRECTORY = Path(__file__).resolve().parent
-MIGRATIONS = ((1, "001_initial_schema.sql"), (2, "002_n1_storage.sql"))
+MIGRATIONS = ((1, "001_initial_schema.sql"), (2, "002_n1_storage.sql"),
+              (3, "003_deletion_active_devices.sql"))
 LATEST_VERSION = MIGRATIONS[-1][0]
 EXPECTED_TRIGGERS = {
     "event_envelopes_generation_insert", "event_envelopes_generation_update",
